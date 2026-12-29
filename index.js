@@ -1730,16 +1730,42 @@ function sessionIdOfSession(session) {
   return "";
 }
 
-function isArmorSessionForCtx(ctx, sid) {
-  if (!sid) return false;
-  if (ACTIVE_ARMOR_SESSIONS.has(sid)) return true;
+function sessionPresetIdForCtx(ctx, sid) {
+  if (!ctx || !sid) return null;
   try {
     const sessions = ctx.get("sessions");
     const live = sessions?.get?.(sid);
-    const preset = String(live?.header?.agentPreset || live?.header?.preset || live?.agentPreset || "");
-    if (preset === "armor" || /^armor(?:-|$)/.test(preset)) return true;
-  } catch {}
-  return false;
+    if (!live) return null;
+    try {
+      const presets = ctx.get("agentPresets");
+      if (presets && typeof presets.presetForSession === "function") {
+        const id = presets.presetForSession(live);
+        if (typeof id === "string" && id) return id;
+      }
+    } catch {}
+    const fromHeader = String(live?.header?.agentPreset || live?.header?.preset || live?.agentPreset || "");
+    return fromHeader || null;
+  } catch {
+    return null;
+  }
+}
+
+function isArmorSessionForCtx(ctx, sid) {
+  if (!sid) return false;
+  if (ACTIVE_ARMOR_SESSIONS.has(sid)) return true;
+  const preset = sessionPresetIdForCtx(ctx, sid);
+  return Boolean(preset && (preset === "armor" || /^armor(?:-|$)/.test(preset)));
+}
+
+function isTurnActiveForCtx(ctx, sid) {
+  if (!ctx || !sid) return false;
+  try {
+    const agents = ctx.get("agents");
+    const agent = agents?.get?.(sid) || agents?.agent?.(sid);
+    return Boolean(agent?.phase?.kind && agent.phase.kind !== "idle");
+  } catch {
+    return false;
+  }
 }
 
 function resolveFallbackSessionIdForCtx(ctx) {
@@ -2060,7 +2086,9 @@ function applyPlugin(ctx, config) {
         writePreferences,
         applyRewind,
         resolveFallbackSessionId: () => resolveFallbackSessionIdForCtx(ctx),
+        getSessionPresetId: (sid) => sessionPresetIdForCtx(ctx, sid),
         isArmorSession: (sid) => isArmorSessionForCtx(ctx, sid),
+        isTurnActive: (sid) => isTurnActiveForCtx(ctx, sid),
         getTurnVerdicts,
         subscribeStateChange,
         subscribeTurnVerdicts,

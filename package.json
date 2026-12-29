@@ -127,6 +127,16 @@
           "panel": "workbench"
         }
       ],
+      "composer.actions": [
+        {
+          "id": "quick-scope",
+          "label": {
+            "zh": "切换范围",
+            "en": "Scope"
+          },
+          "icon": "settings"
+        }
+      ],
       "chat.header.actions": [
         {
           "id": "open-workbench",
