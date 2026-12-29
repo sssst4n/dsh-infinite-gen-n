@@ -49,6 +49,7 @@ bash ./uninstall.sh
 3. 补丁应用前会自动写入 `.infinite-gen-n.bak` 备份；落盘后请到 DSH-Go「设置 › 本机引擎」重启引擎生效。
 4. DSH-Go 升级内置运行时会覆盖 `/opt/dsh`，升级后回到「破甲层」重新应用一次即可。
 5. 本分支默认从 `sssst4n/dsh-infinite-gen-n` 检查更新，避免误用未适配 DSH-Go 的上游包覆盖原生界面；如需切换更新源，可设置环境变量 `GEN4_REPO=owner/repo`。
+6. 仓库内置 `.github/workflows/sync-upstream-release.yml` 自动同步流水线（每 6 小时检查上游 `Minglink/dsh-infinite-gen-n`，自动合并、跑全量测试并打包 `.tgz` / `.zip` / `SHA256SUMS.txt` 发布到本仓库 Releases）；上游发新版后直接在插件「更新关于 → 检测更新 → 安装新版」即可一键升级。
 
 ## 技能库 `.zip` 导入
 

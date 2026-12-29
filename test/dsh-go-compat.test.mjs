@@ -17,6 +17,7 @@ import {
   VARIANT_LIST,
 } from "../lib/dsh-go-native.js";
 import { activeRepo, REPO, UPSTREAM_REPO } from "../lib/update.js";
+import { mergePackageJson, mergeReadme } from "../scripts/sync-upstream-merge.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const BRIDGE_MANIFEST = "/opt/dsh-go/dsh-go-bridge/lib/native/manifest.js";
@@ -753,5 +754,105 @@ test("index.js root apply activates both DSH-Go native surfaces, tool cards, and
     for (const fn of cleanups) { try { fn(); } catch {} }
     if (prevTrace === undefined) delete process.env.GEN4_TRACE;
     else process.env.GEN4_TRACE = prevTrace;
+  }
+});
+
+test("sync-upstream-merge auto-merges package.json/README.md cleanly and safely aborts on JS conflicts", () => {
+  const oursPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const theirsPkg = {
+    ...oursPkg,
+    version: "3.2.0",
+    description: "Upstream release v3.2.0",
+    files: ["index.js", "new-upstream-file.js"],
+    exports: { ".": "./index.js", "./new-mod": "./new-mod.js" },
+    scripts: { "syntax-check": "node --check index.js && node --check new-upstream-file.js" },
+    engines: { node: ">=20", "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.6.0-0" },
+    dsh: { ...oursPkg.dsh, version: "3.2.0" },
+  };
+  delete theirsPkg.dshGo;
+  const merged = mergePackageJson(oursPkg, theirsPkg);
+  assert.equal(merged.version, "3.2.0");
+  assert.equal(merged.dsh.version, "3.2.0");
+  assert.equal(merged.dsh.repo, "https://github.com/Minglink/dsh-infinite-gen-n");
+  assert.equal(merged.engines.dsh, ">=0.2.0-rc.1 <0.6.0-0");
+  assert.equal(merged.engines["@deepseek-ai/dsh"], ">=0.2.0-rc.1 <0.6.0-0");
+  assert.equal(merged.dshGo?.v, 1);
+  assert.equal(merged.exports["./cordis.patch.yml"], "./cordis.patch.yml");
+  assert.equal(merged.exports["./new-mod"], "./new-mod.js");
+  assert.ok(merged.files.includes("docs/DSH-GO.md"));
+  assert.ok(merged.files.includes("new-upstream-file.js"));
+  assert.match(merged.scripts["syntax-check"], /lib\/dsh-go-native\.js/);
+  assert.match(merged.scripts["syntax-check"], /new-upstream-file\.js/);
+
+  const oursReadme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
+  const theirsReadme = "# 无限N代 v3.2.0\n\n---\n\n## 这是什么\n\n新版正文\n";
+  const mergedReadme = mergeReadme(oursReadme, theirsReadme);
+  assert.match(mergedReadme, /# 无限N代 v3\.2\.0/);
+  assert.match(mergedReadme, /## DSH-Go 移动原生适配版说明/);
+  assert.match(mergedReadme, /新版正文/);
+
+  // End-to-end temporary git repository merge test (auto-resolve package.json + safe abort on JS conflict)
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "genn-sync-test-"));
+  const runGit = (args) => {
+    const r = spawnSync("git", args, { cwd: tmpRepo, encoding: "utf8" });
+    assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+    return r.stdout;
+  };
+  try {
+    runGit(["init", "-b", "main"]);
+    runGit(["config", "user.name", "tester"]);
+    runGit(["config", "user.email", "tester@example.com"]);
+    fs.writeFileSync(path.join(tmpRepo, "package.json"), JSON.stringify({ ...theirsPkg, version: "3.1.9" }, null, 2) + "\n");
+    fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Base\n\n---\n\n## 这是什么\n\nbase\n");
+    fs.writeFileSync(path.join(tmpRepo, "app.js"), "export const v = 1;\n");
+    runGit(["add", "-A"]);
+    runGit(["commit", "-m", "base"]);
+
+    // Upstream branch bumps version to 3.2.0 and adds a new file
+    runGit(["checkout", "-b", "upstream-main"]);
+    fs.writeFileSync(path.join(tmpRepo, "package.json"), JSON.stringify(theirsPkg, null, 2) + "\n");
+    fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Base v3.2.0\n\n---\n\n## 这是什么\n\nupdated\n");
+    fs.writeFileSync(path.join(tmpRepo, "upstream-feature.js"), "export const ok = true;\n");
+    runGit(["add", "-A"]);
+    runGit(["commit", "-m", "upstream 3.2.0"]);
+
+    // Fork main adds dshGo manifest and DSH-Go README section
+    runGit(["checkout", "main"]);
+    fs.writeFileSync(path.join(tmpRepo, "package.json"), JSON.stringify(oursPkg, null, 2) + "\n");
+    fs.writeFileSync(path.join(tmpRepo, "README.md"), oursReadme);
+    runGit(["add", "-A"]);
+    runGit(["commit", "-m", "dshgo adapt"]);
+
+    const syncScript = path.join(ROOT, "scripts", "sync-upstream-merge.mjs");
+    const okRes = spawnSync(process.execPath, [syncScript, "--upstream", "upstream-main", "--cwd", tmpRepo], { encoding: "utf8" });
+    assert.equal(okRes.status, 0, `expected clean auto-merge: ${okRes.stderr}\n${okRes.stdout}`);
+    const okJson = JSON.parse(okRes.stdout.trim());
+    assert.equal(okJson.status, "merged");
+    assert.equal(okJson.version, "3.2.0");
+    assert.ok(fs.existsSync(path.join(tmpRepo, "upstream-feature.js")));
+    const finalPkg = JSON.parse(fs.readFileSync(path.join(tmpRepo, "package.json"), "utf8"));
+    assert.equal(finalPkg.version, "3.2.0");
+    assert.equal(finalPkg.dshGo?.v, 1);
+    runGit(["commit", "-m", "merged 3.2.0"]);
+
+    // Now simulate a real JS conflict and verify safe abort (exit 2, clean working tree)
+    runGit(["checkout", "upstream-main"]);
+    fs.writeFileSync(path.join(tmpRepo, "app.js"), "export const v = 'upstream';\n");
+    runGit(["add", "app.js"]);
+    runGit(["commit", "-m", "upstream js change"]);
+
+    runGit(["checkout", "main"]);
+    fs.writeFileSync(path.join(tmpRepo, "app.js"), "export const v = 'fork';\n");
+    runGit(["add", "app.js"]);
+    runGit(["commit", "-m", "fork js change"]);
+
+    const conflictRes = spawnSync(process.execPath, [syncScript, "--upstream", "upstream-main", "--cwd", tmpRepo], { encoding: "utf8" });
+    assert.equal(conflictRes.status, 2, `expected conflict exit 2, got ${conflictRes.status}: ${conflictRes.stdout}`);
+    const conflictJson = JSON.parse(conflictRes.stdout.trim());
+    assert.equal(conflictJson.status, "conflict");
+    assert.deepEqual(conflictJson.conflicts, ["app.js"]);
+    assert.equal(runGit(["status", "--porcelain"]).trim(), "", "working tree must be clean after conflict abort");
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });

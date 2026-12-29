@@ -1,0 +1,224 @@
+name: Sync Upstream & Publish DSH-Go Release
+
+on:
+  schedule:
+    # 每 6 小时自动检查上游 Minglink/dsh-infinite-gen-n 更新
+    - cron: "17 */6 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "即使当前版本 Release 已存在，也重新打包并覆盖上传资产"
+        type: boolean
+        default: false
+      skip_upstream_sync:
+        description: "跳过上游同步，只基于当前 main 验证并发布 Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: Minglink/dsh-infinite-gen-n
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Configure Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Sync upstream Minglink/dsh-infinite-gen-n
+        id: sync
+        if: ${{ github.event_name != 'push' && inputs.skip_upstream_sync != true }}
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream main --no-tags
+
+          set +e
+          node scripts/sync-upstream-merge.mjs --upstream upstream/main --result-file /tmp/sync-result.json
+          rc=$?
+          set -e
+
+          STATUS=$(node -p "JSON.parse(require('fs').readFileSync('/tmp/sync-result.json','utf8')).status")
+          UP_SHORT=$(node -p "JSON.parse(require('fs').readFileSync('/tmp/sync-result.json','utf8')).upstreamShort || ''")
+          echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${UP_SHORT}" >> "$GITHUB_OUTPUT"
+
+          if [ "$rc" -eq 2 ] || [ "$STATUS" = "conflict" ]; then
+            CONFLICTS=$(node -p "(JSON.parse(require('fs').readFileSync('/tmp/sync-result.json','utf8')).conflicts || []).join(', ')")
+            echo "conflicts=${CONFLICTS}" >> "$GITHUB_OUTPUT"
+            echo "::warning::上游同步存在代码冲突，已中止合并：${CONFLICTS}"
+            exit 0
+          fi
+
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::sync-upstream-merge.mjs 异常退出（rc=${rc}）"
+            exit "$rc"
+          fi
+
+          if [ "$STATUS" = "merged" ]; then
+            echo "开始验证上游合并结果..."
+            set +e
+            npm run syntax-check && bash -n install.sh && bash -n uninstall.sh && node --test --test-concurrency=1 test/*.test.mjs > /tmp/sync-test.log 2>&1
+            test_rc=$?
+            set -e
+            tail -n 30 /tmp/sync-test.log || true
+            if [ "$test_rc" -ne 0 ]; then
+              git merge --abort || git reset --hard HEAD
+              echo "status=test-failed" >> "$GITHUB_OUTPUT"
+              echo "::warning::上游合并后测试未通过，已回滚，不推送也不发版"
+              exit 0
+            fi
+            NEW_VER=$(node -p "require('./package.json').version")
+            git commit -m "chore(sync): merge upstream ${UPSTREAM_REPO}@${UP_SHORT} (v${NEW_VER})"
+            git push origin HEAD:main
+            echo "tests_passed=true" >> "$GITHUB_OUTPUT"
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify conflict or test failure via GitHub Issue
+        if: ${{ steps.sync.outputs.status == 'conflict' || steps.sync.outputs.status == 'test-failed' }}
+        run: |
+          STATUS="${{ steps.sync.outputs.status }}"
+          UP_SHORT="${{ steps.sync.outputs.upstream_short }}"
+          CONFLICTS="${{ steps.sync.outputs.conflicts }}"
+          TITLE="[自动同步] 上游 ${UPSTREAM_REPO}@${UP_SHORT} 需手动处理（${STATUS}）"
+
+          if [ "$STATUS" = "conflict" ]; then
+            BODY=$(printf '%s\n' \
+              "定时任务尝试合并上游 \`${UPSTREAM_REPO}@${UP_SHORT}\` 时遇到源码冲突，已安全中止，当前线上版本不受影响。" \
+              "" \
+              "冲突文件：\`${CONFLICTS}\`" \
+              "" \
+              "本地处理命令：" \
+              '```bash' \
+              "git fetch upstream" \
+              "git merge upstream/main" \
+              "npm run syntax-check && node --test --test-concurrency=1 test/*.test.mjs" \
+              "git push origin main" \
+              '```')
+          else
+            LOG_TAIL=$(tail -n 40 /tmp/sync-test.log 2>/dev/null || echo "无日志")
+            BODY=$(printf '%s\n' \
+              "定时任务合并上游 \`${UPSTREAM_REPO}@${UP_SHORT}\` 后测试未通过，已自动回滚，未推送也未发布 Release。" \
+              "" \
+              "测试日志尾部：" \
+              '```' \
+              "${LOG_TAIL}" \
+              '```')
+          fi
+
+          EXISTING=$(gh issue list --state open --search "[自动同步]" --json number,title --jq '.[0].number // empty' || true)
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
+
+      - name: Check whether Release needs publishing
+        id: relcheck
+        if: ${{ steps.sync.outputs.status != 'conflict' && steps.sync.outputs.status != 'test-failed' }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::package.json version (${VERSION}) 不是标准 X.Y.Z 格式，跳过发版"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            if [ "${{ inputs.force_release }}" = "true" ]; then
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              echo "Release ${TAG} 已存在，无需重复发布。"
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run full verification before publishing
+        if: ${{ steps.relcheck.outputs.should_publish == 'true' && steps.sync.outputs.tests_passed != 'true' }}
+        run: |
+          npm run syntax-check
+          bash -n install.sh
+          bash -n uninstall.sh
+          node --test --test-concurrency=1 test/*.test.mjs
+
+      - name: Pack .tgz, .zip and SHA256SUMS.txt
+        if: ${{ steps.relcheck.outputs.should_publish == 'true' }}
+        run: |
+          VERSION="${{ steps.relcheck.outputs.version }}"
+          TGZ="dsh-infinite-gen-n-${VERSION}.tgz"
+          ZIP="dsh-infinite-gen-n-${VERSION}.zip"
+
+          npm pack
+          test -f "$TGZ"
+
+          SIZE=$(wc -c < "$TGZ")
+          echo "Packed ${TGZ}: ${SIZE} bytes"
+          if [ "$SIZE" -gt 33554432 ]; then
+            echo "::error::压缩包超过 DSH-Go 32 MB 导入限制"
+            exit 1
+          fi
+
+          STAGE="$(mktemp -d)"
+          mkdir -p "${STAGE}/dsh-infinite-gen-n-${VERSION}"
+          tar -xzf "$TGZ" -C "${STAGE}/dsh-infinite-gen-n-${VERSION}" --strip-components=1
+          (cd "$STAGE" && zip -qr "${GITHUB_WORKSPACE}/${ZIP}" "dsh-infinite-gen-n-${VERSION}")
+          rm -rf "$STAGE"
+
+          sha256sum "$TGZ" "$ZIP" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: ${{ steps.relcheck.outputs.should_publish == 'true' }}
+        run: |
+          VERSION="${{ steps.relcheck.outputs.version }}"
+          TAG="${{ steps.relcheck.outputs.tag }}"
+          TGZ="dsh-infinite-gen-n-${VERSION}.tgz"
+          ZIP="dsh-infinite-gen-n-${VERSION}.zip"
+          NOTES=$(printf '%s\n' \
+            "无限N代 v${VERSION} DSH-Go 原生适配版（基于上游 ${UPSTREAM_REPO}）。" \
+            "" \
+            "- 已通过语法检查与单元测试" \
+            "- 支持在 DSH-Go 插件「更新关于 → 检测更新 → 安装新版」一键升级" \
+            "- 附带 \`${TGZ}\`、\`${ZIP}\` 与 \`SHA256SUMS.txt\`")
+
+          # 确保标签指向当前已合并并验证通过的 DSH-Go main 提交（避免沿用 fork 继承的旧上游标签）
+          git tag -f "$TAG" HEAD
+          git push -f origin "refs/tags/${TAG}"
+
+          if [ "${{ steps.relcheck.outputs.exists }}" = "true" ]; then
+            gh release upload "$TAG" "$TGZ" "$ZIP" SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "无限N代 ${TAG}（DSH-Go 适配版）" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$TGZ" "$ZIP" SHA256SUMS.txt \
+              --title "无限N代 ${TAG}（DSH-Go 适配版）" \
+              --notes "$NOTES"
+          fi
