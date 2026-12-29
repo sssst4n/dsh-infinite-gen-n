@@ -473,6 +473,7 @@ async function patchStatusSnapshot(opts = {}) {
   }
   const readOnlyHost = hosts.length > 0 && hosts.every((h) => !h.error && h.writable === false);
   const dshGoEnv = isDshGoEnvironment();
+  const noWritableHost = dshGoEnv && hosts.length === 0;
   const dshGoRuntime = readDshGoRuntimeInfo();
   const sealedDesktop = !dshGoEnv && typeof core.desktopAsarStillSealed === "function" && core.desktopAsarStillSealed();
   const dshHome = typeof core.findDshHome === "function" ? core.findDshHome() : "";
@@ -485,6 +486,7 @@ async function patchStatusSnapshot(opts = {}) {
     dshGo: dshGoEnv,
     dshGoRuntime,
     readOnlyHost,
+    noWritableHost,
     sealedDesktop,
     sealedNote: sealedDesktop
       ? "官方桌面端当前以密封 app.asar 运行；点击「一键破甲」将自动解包到 resources/app、应用宿主补丁并重启生效。"
@@ -512,7 +514,9 @@ async function patchApplyAll(core, options = {}) {
   const dshGoEnvCheck = isDshGoEnvironment();
   if (dshGoEnvCheck && typeof core.isAiBaseWritable === "function") {
     const probed = baseofSafe(core.enumeratePatchAiBases({ discover: true }));
-    if (probed.length > 0 && probed.every((b) => !core.isAiBaseWritable(b))) {
+    if (probed.length === 0 || probed.every((b) => !core.isAiBaseWritable(b))) {
+      const noWritableHost = probed.length === 0;
+      const readOnlyHost = probed.length > 0;
       _patchStatusCache = null;
       const snap = await patchStatusSnapshot({ fresh: true }).catch(() => null);
       return Object.assign(
@@ -521,13 +525,14 @@ async function patchApplyAll(core, options = {}) {
           gen4Patch: PATCH_ON ? "on" : "off",
           dshGo: true,
           dshGoRuntime: readDshGoRuntimeInfo(),
-          readOnlyHost: true,
+          readOnlyHost,
+          noWritableHost,
           restarting: false,
           sealedDesktop: false,
           hosts: probed.map((base) => ({ base, writable: false, applied: 0, pending: 0, skipped: 0, na: 0 })),
         },
         snap || {},
-        { readOnlyHost: true, restarting: false },
+        { readOnlyHost, noWritableHost, restarting: false },
       );
     }
   }
@@ -656,7 +661,9 @@ async function patchRevertAll(core, options = {}) {
   const dshGoEnv = isDshGoEnvironment();
   if (dshGoEnv && typeof core.isAiBaseWritable === "function") {
     const probed = baseofSafe(core.enumeratePatchAiBases({ discover: true }));
-    if (probed.length > 0 && probed.every((b) => !core.isAiBaseWritable(b))) {
+    if (probed.length === 0 || probed.every((b) => !core.isAiBaseWritable(b))) {
+      const noWritableHost = probed.length === 0;
+      const readOnlyHost = probed.length > 0;
       _patchStatusCache = null;
       const snap = await patchStatusSnapshot({ fresh: true }).catch(() => null);
       return Object.assign(
@@ -665,12 +672,13 @@ async function patchRevertAll(core, options = {}) {
           gen4Patch: PATCH_ON ? "on" : "off",
           dshGo: true,
           dshGoRuntime: readDshGoRuntimeInfo(),
-          readOnlyHost: true,
+          readOnlyHost,
+          noWritableHost,
           hosts: [],
           sealedDesktop: false,
         },
         snap || {},
-        { readOnlyHost: true, reverted: 0, restarting: false, errors: [] },
+        { readOnlyHost, noWritableHost, reverted: 0, restarting: false, errors: [] },
       );
     }
   }
@@ -1869,7 +1877,8 @@ function createStateBuilders(config) {
         pendingPatches = p;
       } else if (!_healthWarmStarted && PATCH_ON) {
         _healthWarmStarted = true;
-        setTimeout(() => { patchStatusSnapshot().catch(() => {}); }, 800);
+        const warmTimer = setTimeout(() => { patchStatusSnapshot().catch(() => {}); }, 800);
+        warmTimer.unref?.();
       }
     } catch { /* ignore */ }
     return { sealedDesktop, pendingPatches, dshGoEnv };

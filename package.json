@@ -9,6 +9,7 @@
     "./client": "./client.js",
     "./preheat": "./preheat.js",
     "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
     "./dump": "./dump.js",
     "./spoof-engine": "./spoof-engine/index.js"
   },
@@ -95,9 +96,6 @@
       "en": "Infinite Gen-N"
     },
     "icon": "sparkle",
-    "wants": [
-      "message"
-    ],
     "capabilities": [
       "files"
     ],
@@ -113,7 +111,8 @@
           "placement": [
             "chat.panel",
             "session.tab",
-            "features"
+            "features",
+            "plugin"
           ],
           "presentation": "sheet"
         }

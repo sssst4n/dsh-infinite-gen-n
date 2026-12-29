@@ -38,7 +38,12 @@ DSH_HOME="$(cd "$DSH_HOME" && pwd)"
 say "DSH_HOME = $DSH_HOME"
 
 if [ "$PROFILE_EXPLICIT" = "0" ]; then
-  if [ "${DSH_GO:-}" = "1" ] || [ -d "/opt/dsh-go/dsh-go-bridge" ] || [ -f "/etc/dsh-app/runtime.json" ] || { [ -d "$DSH_HOME/profiles/web" ] && [ ! -d "$DSH_HOME/profiles/desktop" ]; }; then
+  if [ "${DSH_GO:-}" = "1" ] \
+    || [ -n "${DSH_GO_RUNTIME_ROOT:-}" ] \
+    || [ -n "${DSH_GO_OHOS_NATIVE_LIBRARY_DIR:-}" ] \
+    || [ -d "/opt/dsh-go/dsh-go-bridge" ] \
+    || [ -f "/etc/dsh-app/runtime.json" ] \
+    || { [ -d "$DSH_HOME/profiles/web" ] && [ ! -d "$DSH_HOME/profiles/desktop" ]; }; then
     PROFILE="web"
   else
     PROFILE="desktop"
@@ -117,16 +122,24 @@ else
 fi
 
 TARGETS=(
+  "$DSH_HOME/dsh-go/plugins/$PLUGIN"
   "$DSH_HOME/plugins/$PLUGIN"
   "$DSH_HOME/node_modules/$PLUGIN"
   "$DSH_HOME/profiles/$PROFILE/node_modules/$PLUGIN"
 )
 
-if [ -f "$DSH_HOME/plugins/$PLUGIN/lib/host-patch/agents-md.js" ]; then
+AGENTS_MD_SCRIPT=""
+for cand in "$DSH_HOME/dsh-go/plugins/$PLUGIN/lib/host-patch/agents-md.js" "$DSH_HOME/plugins/$PLUGIN/lib/host-patch/agents-md.js"; do
+  if [ -f "$cand" ]; then
+    AGENTS_MD_SCRIPT="$cand"
+    break
+  fi
+done
+if [ -n "$AGENTS_MD_SCRIPT" ]; then
   if [ "$DRY_RUN" = "1" ]; then
     ok "DRY-RUN 将清理 $DSH_HOME/AGENTS.md 中的受管区块"
   elif command -v node >/dev/null 2>&1; then
-    if node "$DSH_HOME/plugins/$PLUGIN/lib/host-patch/agents-md.js" remove "$DSH_HOME" >/dev/null 2>&1; then
+    if node "$AGENTS_MD_SCRIPT" remove "$DSH_HOME" >/dev/null 2>&1; then
       ok "已清理 $DSH_HOME/AGENTS.md 中的受管区块"
     fi
   fi

@@ -47,7 +47,11 @@ while getopts ":v:p:f:r:lnN" opt; do
 done
 
 is_dsh_go() {
-  [ "${DSH_GO:-}" = "1" ] || [ -d "/opt/dsh-go/dsh-go-bridge" ] || [ -f "/etc/dsh-app/runtime.json" ]
+  [ "${DSH_GO:-}" = "1" ] \
+    || [ -n "${DSH_GO_RUNTIME_ROOT:-}" ] \
+    || [ -n "${DSH_GO_OHOS_NATIVE_LIBRARY_DIR:-}" ] \
+    || [ -d "/opt/dsh-go/dsh-go-bridge" ] \
+    || [ -f "/etc/dsh-app/runtime.json" ]
 }
 
 download_file() {
@@ -88,6 +92,35 @@ sha256() {
 
 # DSH 0.2.2+ 的 profile 由 pnpm 管理：必须走 `dsh plugin` 维护依赖、
 # dsh.profile.bundles 和锁文件，裸拷 profiles/<p>/node_modules 会被下一次 pnpm 清掉。
+offline_link_profile_plugin() {
+  local plugin_dir="$1"
+  local pj="$PROFILE_DIR/package.json"
+  local node_bin=""
+  node_bin="$(find_node_bin 2>/dev/null || true)"
+  [ -n "$node_bin" ] || die "离线软链兜底失败：找不到 node"
+  mkdir -p "$PROFILE_DIR/node_modules"
+  "$node_bin" - "$pj" "$PLUGIN" "$plugin_dir" <<'NODE'
+const fs = require('node:fs');
+const [pj, plugin, pluginDir] = process.argv.slice(2);
+let json = {};
+if (fs.existsSync(pj)) {
+  json = JSON.parse(fs.readFileSync(pj, 'utf8'));
+} else {
+  json = { name: 'dsh-profile-web', private: true };
+}
+if (!json.dependencies || typeof json.dependencies !== 'object') json.dependencies = {};
+json.dependencies[plugin] = `link:${pluginDir}`;
+if (!json.dsh || typeof json.dsh !== 'object') json.dsh = {};
+if (!json.dsh.profile || typeof json.dsh.profile !== 'object') json.dsh.profile = {};
+const bundles = Array.isArray(json.dsh.profile.bundles) ? json.dsh.profile.bundles : [];
+if (!bundles.includes(plugin)) json.dsh.profile.bundles = [...bundles, plugin];
+fs.writeFileSync(pj, JSON.stringify(json, null, 2) + '\n');
+NODE
+  rm -rf "$PROFILE_DIR/node_modules/$PLUGIN"
+  ln -s "$plugin_dir" "$PROFILE_DIR/node_modules/$PLUGIN"
+  warn "已走 DSH-Go 离线软链兜底：写入 package.json（link:${plugin_dir}）并创建 node_modules 软链"
+}
+
 run_dsh_plugin_add() {
   local plugin_dir="$1"
   # DSH Desktop 的 desktop profile 由 Electron 独占，CLI 会拒绝；优先走 DSH 内置 pnpm，再回退系统/常见路径 pnpm。
@@ -147,10 +180,34 @@ run_dsh_plugin_add() {
     fi
     die "desktop profile 需要 pnpm（未检测到 DSH 内置 pnpm，系统 PATH 及常见目录中也无 pnpm）；请安装 pnpm 后重试"
   fi
+  if [ "${DSH_GO_OFFLINE_LINK:-0}" = "1" ]; then
+    offline_link_profile_plugin "$plugin_dir"
+    return 0
+  fi
   if command -v dsh >/dev/null 2>&1; then
-    DSH_HOME="$DSH_HOME" dsh plugin --profile "$PROFILE" add "$plugin_dir"
+    if DSH_HOME="$DSH_HOME" dsh plugin --profile "$PROFILE" add "$plugin_dir"; then
+      return 0
+    fi
+    if is_dsh_go; then
+      warn "dsh plugin add 失败（可能离线或源不可达），自动切换 DSH-Go 离线软链兜底…"
+      offline_link_profile_plugin "$plugin_dir"
+      return 0
+    fi
+    die "dsh plugin add 失败"
   elif [ -n "${DSH_NODE_EXECUTABLE:-}" ] && [ -n "${DSH_INSTALL_DIR:-}" ]; then
-    DSH_HOME="$DSH_HOME" "$DSH_NODE_EXECUTABLE" "$DSH_INSTALL_DIR/lib/bin.js" plugin --profile "$PROFILE" add "$plugin_dir"
+    if DSH_HOME="$DSH_HOME" "$DSH_NODE_EXECUTABLE" "$DSH_INSTALL_DIR/lib/bin.js" plugin --profile "$PROFILE" add "$plugin_dir"; then
+      return 0
+    fi
+    if is_dsh_go; then
+      warn "dsh plugin add 失败，自动切换 DSH-Go 离线软链兜底…"
+      offline_link_profile_plugin "$plugin_dir"
+      return 0
+    fi
+    die "dsh plugin add 失败"
+  elif is_dsh_go; then
+    warn "未检测到 dsh CLI，使用 DSH-Go 离线软链兜底…"
+    offline_link_profile_plugin "$plugin_dir"
+    return 0
   else
     die "找不到 dsh 命令；请把 dsh 加入 PATH，或设置 DSH_NODE_EXECUTABLE + DSH_INSTALL_DIR"
   fi
@@ -249,7 +306,13 @@ fi
 PROFILE_DIR="$DSH_HOME/profiles/$PROFILE"
 [ -d "$PROFILE_DIR" ] || die "profile 不存在：${PROFILE_DIR}（用 -p 指定，如 web 或 desktop）"
 say "目标 profile = $PROFILE$(is_dsh_go && printf '（已检测到 DSH-Go 环境）')"
-PLUGIN_DIR="$DSH_HOME/plugins/$PLUGIN"
+# DSH-Go 官方推荐将本机插件存放在 $DSH_HOME/dsh-go/plugins/<名>（「重置引擎」时默认保留）
+if is_dsh_go; then
+  PLUGIN_DIR="$DSH_HOME/dsh-go/plugins/$PLUGIN"
+else
+  PLUGIN_DIR="$DSH_HOME/plugins/$PLUGIN"
+fi
+LEGACY_PLUGIN_DIR="$DSH_HOME/plugins/$PLUGIN"
 TARGETS=("$PLUGIN_DIR")
 
 # ---- 3. 回滚 ----
@@ -304,6 +367,10 @@ install_from_dir() {
       mkdir -p "$dest"
       cp -R "$t/." "$dest/"
     done
+    if [ "$PLUGIN_DIR" != "$LEGACY_PLUGIN_DIR" ] && [ -d "$LEGACY_PLUGIN_DIR" ] && [ ! -d "$bdir/plugins/$PLUGIN" ]; then
+      mkdir -p "$bdir/plugins/$PLUGIN"
+      cp -R "$LEGACY_PLUGIN_DIR/." "$bdir/plugins/$PLUGIN/"
+    fi
     [ -d "$bdir" ] && ok "已备份到 plugin-backups/$stamp"
   fi
 
@@ -323,6 +390,10 @@ install_from_dir() {
 
   run_dsh_plugin_add "${TARGETS[0]}"
   ensure_profile_bundle
+  if [ "$PLUGIN_DIR" != "$LEGACY_PLUGIN_DIR" ] && [ -d "$LEGACY_PLUGIN_DIR" ]; then
+    rm -rf "$LEGACY_PLUGIN_DIR"
+    ok "已迁移旧目录 $LEGACY_PLUGIN_DIR -> $PLUGIN_DIR"
+  fi
   local inst_dir="$PROFILE_DIR/node_modules/$PLUGIN"
   [ -f "$inst_dir/package.json" ] || die "dsh plugin add 后 profile node_modules 中没有 $PLUGIN"
   if [ ! -L "$inst_dir" ]; then

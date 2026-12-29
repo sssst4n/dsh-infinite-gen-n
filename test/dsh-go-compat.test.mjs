@@ -110,6 +110,13 @@ function createMockDshGo() {
 test("package.json dshGo manifest passes dsh-go-bridge validator with zero errors and warnings", async (t) => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   assert.ok(pkg.dshGo && pkg.dshGo.v === 1, "package.json should declare dshGo v1 manifest");
+  assert.equal(pkg.dshGo.wants, undefined, "unused wants:['message'] should be removed to avoid extra prompt");
+  assert.equal(pkg.exports?.["./cordis.patch.yml"], "./cordis.patch.yml", "package.json should export ./cordis.patch.yml");
+  assert.ok(
+    Array.isArray(pkg.dshGo.contributes?.panels?.[0]?.placement) &&
+      pkg.dshGo.contributes.panels[0].placement.includes("plugin"),
+    "workbench panel should include plugin detail placement",
+  );
   assert.ok(typeof pkg.engines?.dsh === "string" && pkg.engines.dsh.length > 0, "package.json should declare engines.dsh");
   assert.ok(
     typeof pkg.engines?.["@deepseek-ai/dsh"] === "string" && pkg.engines["@deepseek-ai/dsh"].length > 0,
@@ -127,34 +134,42 @@ test("package.json dshGo manifest passes dsh-go-bridge validator with zero error
   }
   const { checkManifest } = await import(BRIDGE_MANIFEST);
   for (const locale of ["zh", "en"]) {
-    const res = checkManifest(pkg, ROOT, {
-      locale,
-      features: ["files", "prompt", "open-params"],
-      handlers: [
-        "quick-scope",
-        "rewind-once",
-        "rewind-round",
-        "sess-rewind",
-        "cmd-rewind",
-        "cmd-genn-scope",
-        "set-scope",
-        "set-variant",
-        "set-skill-channel",
-      ],
-      panels: ["workbench"],
-      dataPanels: ["workbench"],
-      strips: ["armor-status"],
-      notes: ["verdict"],
-      settings: true,
-    });
-    assert.equal(res.state, "ok", `locale=${locale} should be ok`);
-    assert.deepEqual(res.issues, [], `locale=${locale} should have 0 issues`);
+    for (const surfaces of [undefined, ["plugin"]]) {
+      const res = checkManifest(pkg, ROOT, {
+        locale,
+        features: ["files", "prompt", "open-params"],
+        ...(surfaces ? { surfaces } : {}),
+        handlers: [
+          "quick-scope",
+          "rewind-once",
+          "rewind-round",
+          "sess-rewind",
+          "cmd-rewind",
+          "cmd-genn-scope",
+          "set-scope",
+          "set-variant",
+          "set-skill-channel",
+        ],
+        panels: ["workbench"],
+        dataPanels: ["workbench"],
+        strips: ["armor-status"],
+        notes: ["verdict"],
+        settings: true,
+      });
+      assert.equal(res.state, "ok", `locale=${locale} should be ok`);
+      assert.deepEqual(res.issues, [], `locale=${locale} should have 0 issues`);
+    }
   }
 });
 
 test("surface.js detects DSH-Go runtime cleanly and reads runtime.json metadata", () => {
   assert.equal(isDshGoEnvironment({ env: { DSH_GO: "1" }, probeFs: false }), true);
   assert.equal(isDshGoEnvironment({ env: { DSH_GO: "0" }, probeFs: false }), false);
+  assert.equal(isDshGoEnvironment({ env: { DSH_GO_RUNTIME_ROOT: "/opt/dsh" }, probeFs: false }), true);
+  assert.equal(isDshGoEnvironment({ env: { DSH_GO_OHOS_NATIVE_LIBRARY_DIR: "/data/storage/ohos" }, probeFs: false }), true);
+  assert.equal(isDshGoEnvironment({ env: {}, platform: "android", probeFs: false }), true);
+  assert.equal(isDshGoEnvironment({ env: {}, bridgeMounted: true, probeFs: false }), true);
+  assert.equal(isDshGoEnvironment({ env: { DSH_GO: "0" }, platform: "android", bridgeMounted: true, probeFs: false }), false);
   assert.equal(
     isDshGoEnvironment({
       env: {},
@@ -249,6 +264,7 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     pendingPatches: 0,
     activeTurn: false,
     readOnlyHost: false,
+    noWritableHost: false,
     skills: [
       { name: "genn-security", description: "Security layer", builtin: true, enabled: false, locked: false },
       { name: "custom-demo", description: "Custom skill", builtin: false, enabled: false, locked: false },
@@ -296,8 +312,12 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     envSkillChannel: () => undefined,
     patchStatusSnapshot: async () => ({
       ok: true,
+      dshGo: true,
       readOnlyHost: state.readOnlyHost,
-      hosts: [{ base: "/opt/dsh/node_modules/@deepseek-ai", writable: !state.readOnlyHost, applied: 74, pending: 0, skipped: 2, na: 12, pendingIds: [] }],
+      noWritableHost: state.noWritableHost,
+      hosts: state.noWritableHost
+        ? []
+        : [{ base: "/opt/dsh/node_modules/@deepseek-ai", writable: !state.readOnlyHost, applied: 74, pending: 0, skipped: 2, na: 12, pendingIds: [] }],
       agentsMd: { exists: true, managed: true, gennManaged: true },
     }),
     patchApplyAll: async () => {
@@ -468,6 +488,21 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     assert.match(roRevert.toast, /只读/);
     state.readOnlyHost = false;
 
+    // 5c. Verify sandbox / no external writable engine shows gentle info notice and skips writes
+    state.noWritableHost = true;
+    const nwRefresh = wb.actions["patch-refresh"]({}, {});
+    const nwSettled = await assertValidPending(nwRefresh, "patch-refresh-nowritable");
+    assert.equal(nwSettled.patch.patchBannerTone, "info");
+    assert.match(nwSettled.patch.patchBannerText, /无外部可写引擎/);
+    const nwApply = wb.actions["patch-apply"]({}, {});
+    assertValidImmediate(nwApply, "patch-apply-nowritable");
+    assert.match(nwApply.toast, /无外部可写引擎/);
+    assert.equal(patchApplyCalled, 1, "noWritableHost must not invoke patchApplyAll");
+    const nwRevert = wb.actions["ask-revert-patch"]({}, {});
+    assertValidImmediate(nwRevert, "ask-revert-nowritable");
+    assert.match(nwRevert.toast, /无外部可写引擎/);
+    state.noWritableHost = false;
+
     // 6. Verify update check & confirm apply use valid native pending deferred flows
     wb.actions["tab-update"]({}, {});
     const checkPending = wb.actions["update-check"]({}, {});
@@ -499,13 +534,22 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     }
     assert.equal(VARIANT_LIST.length, 5);
     assert.equal(variantMeta("bai").short, "白无限");
+
+    // 9. Verify disposing scoped ctx leaves dshGo registrations intact for bridge/plugin-kit inspection
+    mock.dispose();
+    stop();
+    assert.equal(mock.panels.size, 1, "dshGo panel should remain owned by host callerCtx.effect");
+    assert.equal(mock.strips.size, 1, "dshGo strip should remain owned by host callerCtx.effect");
+    assert.equal(mock.handlers.size, 9, "dshGo handlers should remain owned by host callerCtx.effect");
+    assert.equal(mock.turnNotes.size, 1, "dshGo turnNote should remain owned by host callerCtx.effect");
+    assert.equal(typeof mock.getSettingsFn(), "function", "dshGo settings should remain owned by host callerCtx.effect");
   } finally {
     mock.dispose();
     stop();
   }
 });
 
-test("install.sh and uninstall.sh pass bash syntax check and auto-select web profile on DSH-Go", () => {
+test("install.sh and uninstall.sh pass bash syntax check, auto-select web profile, and support offline symlink fallback on DSH-Go", () => {
   for (const script of ["install.sh", "uninstall.sh"]) {
     const r = spawnSync("bash", ["-n", path.join(ROOT, script)], { encoding: "utf8" });
     assert.equal(r.status, 0, `${script} should pass bash -n: ${r.stderr}`);
@@ -520,6 +564,26 @@ test("install.sh and uninstall.sh pass bash syntax check and auto-select web pro
     assert.equal(dry.status, 0, `dry-run install.sh failed: ${dry.stderr}\n${dry.stdout}`);
     assert.match(dry.stdout, /目标 profile = web/);
     assert.match(dry.stdout, /DRY-RUN/);
+
+    // Verify DSH_GO_OHOS_NATIVE_LIBRARY_DIR + offline symlink fallback installs to dsh-go/plugins
+    const offline = spawnSync("bash", [path.join(ROOT, "install.sh")], {
+      env: {
+        ...process.env,
+        DSH_HOME: tmpHome,
+        DSH_GO: "",
+        DSH_GO_OHOS_NATIVE_LIBRARY_DIR: "/data/storage/ohos",
+        DSH_GO_OFFLINE_LINK: "1",
+      },
+      encoding: "utf8",
+    });
+    assert.equal(offline.status, 0, `offline install.sh failed: ${offline.stderr}\n${offline.stdout}`);
+    const installedPluginDir = path.join(tmpHome, "dsh-go", "plugins", "dsh-infinite-gen-n");
+    const linkedDir = path.join(tmpHome, "profiles", "web", "node_modules", "dsh-infinite-gen-n");
+    assert.ok(fs.existsSync(path.join(installedPluginDir, "lib", "dsh-go-native.js")), "should install under dsh-go/plugins/");
+    assert.ok(fs.lstatSync(linkedDir).isSymbolicLink(), "offline fallback should create node_modules symlink");
+    const webPkg = JSON.parse(fs.readFileSync(path.join(tmpHome, "profiles", "web", "package.json"), "utf8"));
+    assert.equal(webPkg.dependencies?.["dsh-infinite-gen-n"], `link:${installedPluginDir}`);
+    assert.ok(webPkg.dsh?.profile?.bundles?.includes("dsh-infinite-gen-n"));
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -584,6 +648,15 @@ test("native tool cards stay within DSH-Go toolCard budgets and degrade safely",
   });
   assertValidCard(roCard, "nv_patch_status readonly");
   assert.equal(roCard["dsh-go/view"].children[0].tone, "info");
+
+  const sandboxCard = buildPatchStatusToolCard({}, {
+    dshGo: true,
+    noWritableHost: true,
+    hosts: [],
+  });
+  assertValidCard(sandboxCard, "nv_patch_status sandbox noWritableHost");
+  assert.equal(sandboxCard["dsh-go/view"].children[0].tone, "info");
+  assert.match(sandboxCard["dsh-go/view"].children[0].text, /无外部可写引擎/);
 
   // Fail-safe on malformed / error inputs
   assert.deepEqual(buildVerifyToolCard({}, null), {});
