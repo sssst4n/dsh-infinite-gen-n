@@ -43,6 +43,7 @@
     "specialists",
     "dump.js",
     "cot-guard.js",
+    "docs/DSH-GO.md",
     "docs/screenshots"
   ],
   "scripts": {
@@ -68,6 +69,7 @@
   "license": "SEE LICENSE",
   "engines": {
     "node": ">=20",
+    "dsh": ">=0.2.0-rc.1 <0.5.0-0",
     "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.5.0-0"
   },
   "dsh": {
@@ -164,6 +166,16 @@
             "en": "Rewind All"
           },
           "icon": "history"
+        }
+      ],
+      "session.actions": [
+        {
+          "id": "sess-rewind",
+          "label": {
+            "zh": "撤回重编",
+            "en": "Rewind"
+          },
+          "icon": "retry"
         }
       ],
       "composer.commands": [

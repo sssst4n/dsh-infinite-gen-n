@@ -11,11 +11,18 @@ import { fileURLToPath } from "node:url";
 
 const IS_WIN = process.platform === "win32";
 const _require = createRequire(import.meta.url);
-// 除显式环境变量外，补充宿主办入口 (argv[1]) 与插件自身目录，确保在未设
-// DSH_INSTALL_DIR/DSH_PROFILE_DIR 的桌面端 host 进程中也能准确探测 0.3.x / 0.4.x 宿主包。
+// 除显式环境变量外，补充宿主办入口 (argv[1])、DSH-Go 运行时目录与插件自身目录，
+// 确保在桌面端 host 与 DSH-Go Android/容器环境下都能准确探测 0.3.x / 0.4.x 宿主包。
+// 当外部显式指定了 DSH_INSTALL_DIR / DSH_PROFILE_DIR 时，不回落到系统全局 /opt/dsh，
+// 避免 0.4.0 宿主误命中旧版 0.3.x 目录里的可选包。
+const HAS_EXPLICIT_HOST_ROOT = Boolean(process.env.DSH_INSTALL_DIR || process.env.DSH_PROFILE_DIR);
 const SEARCH_ROOTS = [...new Set([
   process.env.DSH_INSTALL_DIR,
   process.env.DSH_PROFILE_DIR,
+  process.env.DSH_GO_RUNTIME_ROOT,
+  process.env.DSH_AI_ROOT ? dirname(dirname(process.env.DSH_AI_ROOT)) : "",
+  !HAS_EXPLICIT_HOST_ROOT && !IS_WIN && process.env.PREFIX ? join(process.env.PREFIX, "lib") : "",
+  !HAS_EXPLICIT_HOST_ROOT && !IS_WIN ? "/opt/dsh" : "",
   process.argv[1] ? dirname(process.argv[1]) : "",
   dirname(fileURLToPath(import.meta.url)),
 ].filter((value) => typeof value === "string" && value.length > 0))];

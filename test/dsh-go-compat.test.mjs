@@ -6,7 +6,16 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { isDshGoEnvironment, readDshGoRuntimeInfo } from "../lib/host-patch/surface.js";
-import { formatTurnNote, installDshGoNative, variantMeta, VARIANT_LIST } from "../lib/dsh-go-native.js";
+import { dshGoAiBaseCandidates, isAiBaseWritable } from "../lib/host-patch/core.js";
+import {
+  buildPatchStatusToolCard,
+  buildProfileToolCard,
+  buildVerifyToolCard,
+  formatTurnNote,
+  installDshGoNative,
+  variantMeta,
+  VARIANT_LIST,
+} from "../lib/dsh-go-native.js";
 import { activeRepo, REPO, UPSTREAM_REPO } from "../lib/update.js";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -101,6 +110,11 @@ function createMockDshGo() {
 test("package.json dshGo manifest passes dsh-go-bridge validator with zero errors and warnings", async (t) => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   assert.ok(pkg.dshGo && pkg.dshGo.v === 1, "package.json should declare dshGo v1 manifest");
+  assert.ok(typeof pkg.engines?.dsh === "string" && pkg.engines.dsh.length > 0, "package.json should declare engines.dsh");
+  assert.ok(
+    typeof pkg.engines?.["@deepseek-ai/dsh"] === "string" && pkg.engines["@deepseek-ai/dsh"].length > 0,
+    "package.json should keep engines['@deepseek-ai/dsh']",
+  );
   // Upstream origin-seal fields must remain intact.
   assert.equal(pkg.name, "dsh-infinite-gen-n");
   assert.equal(pkg.dsh?.id, "dsh-infinite-gen-n");
@@ -120,6 +134,7 @@ test("package.json dshGo manifest passes dsh-go-bridge validator with zero error
         "quick-scope",
         "rewind-once",
         "rewind-round",
+        "sess-rewind",
         "cmd-rewind",
         "cmd-genn-scope",
         "set-scope",
@@ -233,6 +248,7 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     skillChannel: false,
     pendingPatches: 0,
     activeTurn: false,
+    readOnlyHost: false,
     skills: [
       { name: "genn-security", description: "Security layer", builtin: true, enabled: false, locked: false },
       { name: "custom-demo", description: "Custom skill", builtin: false, enabled: false, locked: false },
@@ -280,7 +296,8 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     envSkillChannel: () => undefined,
     patchStatusSnapshot: async () => ({
       ok: true,
-      hosts: [{ base: "/opt/dsh/node_modules/@deepseek-ai", applied: 74, pending: 0, skipped: 2, na: 12, pendingIds: [] }],
+      readOnlyHost: state.readOnlyHost,
+      hosts: [{ base: "/opt/dsh/node_modules/@deepseek-ai", writable: !state.readOnlyHost, applied: 74, pending: 0, skipped: 2, na: 12, pendingIds: [] }],
       agentsMd: { exists: true, managed: true, gennManaged: true },
     }),
     patchApplyAll: async () => {
@@ -334,6 +351,7 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
       "quick-scope",
       "rewind-once",
       "rewind-round",
+      "sess-rewind",
       "cmd-rewind",
       "cmd-genn-scope",
       "set-scope",
@@ -390,10 +408,23 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     assert.ok([...stripOut.text].length <= 24);
     stopStrip();
 
-    // 4. Verify message rewind actions (idle immediate + active-turn pending + >2000 char insert+copy)
+    // 3b. Verify copy-diag action returns valid compact JSON copy effect
+    const diagRes = wb.actions["copy-diag"]({ sessionId: "armor-s" }, {});
+    assertValidImmediate(diagRes, "copy-diag");
+    assert.ok(typeof diagRes.copy === "string" && diagRes.copy.length > 0 && diagRes.copy.length <= 8000);
+    const diagJson = JSON.parse(diagRes.copy);
+    assert.equal(diagJson.plugin, "dsh-infinite-gen-n");
+    assert.equal(diagJson.variant, "spec-1214");
+    assert.equal(diagJson.sessionPreset, "armor-bai");
+
+    // 4. Verify message & session rewind actions (idle immediate + active-turn pending + >2000 char insert+copy)
     const rw1 = await mock.handlers.get("rewind-once")({ sessionId: "s1" }, {});
     assertValidImmediate(rw1, "rewind-once");
     assert.equal(rw1.insert, "上一句原文");
+
+    const rwSess = await mock.handlers.get("sess-rewind")({ sessionId: "s1" }, {});
+    assertValidImmediate(rwSess, "sess-rewind");
+    assert.equal(rwSess.insert, "上一句原文");
 
     const rw2 = await mock.handlers.get("cmd-rewind")({ sessionId: "s1" }, { value: "round" });
     assertValidImmediate(rw2, "cmd-rewind");
@@ -409,7 +440,7 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     const rwSettled = await assertValidPending(rwPending, "rewind-active-turn");
     assert.equal(rwSettled.insert, "上一句原文");
     state.activeTurn = false;
-    assert.equal(rewindCalls.length, 4);
+    assert.equal(rewindCalls.length, 5);
 
     // 5. Verify patch apply & confirm-revert use valid native pending deferred flows
     wb.actions["tab-patch"]({}, {});
@@ -422,6 +453,20 @@ test("installDshGoNative registers all surfaces, obeys mobile 2-col layout, and 
     assert.ok(JSON.stringify(wb.view({}, {})).includes("confirm-revert-patch"));
     const revertPending = wb.actions["confirm-revert-patch"]({}, { value: { confirmed: true } });
     await assertValidPending(revertPending, "confirm-revert-patch");
+
+    // 5b. Verify read-only host skips patch writes & revert safely
+    state.readOnlyHost = true;
+    const roRefresh = wb.actions["patch-refresh"]({}, {});
+    const roSettled = await assertValidPending(roRefresh, "patch-refresh-readonly");
+    assert.match(roSettled.patch.patchBannerText, /只读/);
+    const roApply = wb.actions["patch-apply"]({}, {});
+    assertValidImmediate(roApply, "patch-apply-readonly");
+    assert.match(roApply.toast, /只读/);
+    assert.equal(patchApplyCalled, 1, "read-only host must not invoke patchApplyAll");
+    const roRevert = wb.actions["ask-revert-patch"]({}, {});
+    assertValidImmediate(roRevert, "ask-revert-readonly");
+    assert.match(roRevert.toast, /只读/);
+    state.readOnlyHost = false;
 
     // 6. Verify update check & confirm apply use valid native pending deferred flows
     wb.actions["tab-update"]({}, {});
@@ -480,10 +525,113 @@ test("install.sh and uninstall.sh pass bash syntax check and auto-select web pro
   }
 });
 
-test("index.js root apply activates both DSH-Go native surfaces and Web routes with intact origin seal", async () => {
+test("native tool cards stay within DSH-Go toolCard budgets and degrade safely", () => {
+  const assertValidCard = (meta, label) => {
+    assert.ok(meta && typeof meta === "object" && meta["dsh-go/view"], `${label}: should return dsh-go/view`);
+    const view = meta["dsh-go/view"];
+    const bytes = Buffer.byteLength(JSON.stringify(view), "utf8");
+    const stats = viewStats(view);
+    assert.ok(bytes <= 8192, `${label}: bytes (${bytes}) <= 8192`);
+    assert.ok(stats.nodes <= 40, `${label}: nodes (${stats.nodes}) <= 40`);
+    assert.ok(stats.depth <= 6, `${label}: depth (${stats.depth}) <= 6`);
+    assert.equal(view.type, "stack");
+    assert.ok(typeof view.title === "string" && view.title.length > 0);
+  };
+
+  assertValidCard(
+    buildVerifyToolCard({}, {
+      version: "3.1.9",
+      implementationRevision: "rev-test",
+      variant: "bai",
+      scope: "global",
+      promptSetHash: "a".repeat(64),
+      verdict: "OK",
+      checks: [{ name: "prompt", pass: true }, { name: "scope", pass: true }],
+    }),
+    "nv_verify pass",
+  );
+  const failCard = buildVerifyToolCard({}, {
+    version: "3.1.9",
+    variant: "n3",
+    scope: "local",
+    verdict: "FAIL",
+    checks: [{ name: "prompt", pass: true }, { name: "agents-md", pass: false }],
+  });
+  assertValidCard(failCard, "nv_verify fail");
+  assert.equal(failCard["dsh-go/view"].children[0].tone, "warn");
+
+  assertValidCard(
+    buildProfileToolCard({}, {
+      version: "3.1.9",
+      variant: "spec-1214",
+      scope: "local",
+      promptSetHash: "b".repeat(64),
+      merge: { slotCount: 4, knowledgeTopics: ["web", "api"], specialistCount: 25 },
+    }),
+    "nv_profile",
+  );
+
+  assertValidCard(
+    buildPatchStatusToolCard({}, {
+      hosts: [{ base: "/opt/dsh/node_modules/@deepseek-ai", writable: true, applied: 74, pending: 0, skipped: 2, na: 12 }],
+      agentsMd: { exists: true, managed: true },
+    }),
+    "nv_patch_status applied",
+  );
+  const roCard = buildPatchStatusToolCard({}, {
+    readOnlyHost: true,
+    hosts: [{ base: "/opt/dsh/node_modules/@deepseek-ai", writable: false, applied: 0, pending: 0, skipped: 0, na: 0 }],
+  });
+  assertValidCard(roCard, "nv_patch_status readonly");
+  assert.equal(roCard["dsh-go/view"].children[0].tone, "info");
+
+  // Fail-safe on malformed / error inputs
+  assert.deepEqual(buildVerifyToolCard({}, null), {});
+  assert.deepEqual(buildProfileToolCard({}, undefined), {});
+  assert.deepEqual(buildPatchStatusToolCard({}, { error: "boom" }), {});
+});
+
+test("dshGoAiBaseCandidates, isAiBaseWritable, and preset-rows DSH-Go search roots work cleanly", async () => {
+  const cands = dshGoAiBaseCandidates(
+    {
+      DSH_AI_ROOT: "/custom/ai/@deepseek-ai",
+      DSH_GO_RUNTIME_ROOT: "/custom/dshgo",
+      DSH_INSTALL_DIR: "/custom/install",
+      PREFIX: "/data/data/com.termux/files/usr",
+    },
+    "linux",
+  );
+  assert.ok(cands.includes(path.normalize("/custom/ai/@deepseek-ai")));
+  assert.ok(cands.includes(path.normalize("/custom/dshgo/node_modules/@deepseek-ai")));
+  assert.ok(cands.includes(path.normalize("/custom/install/node_modules/@deepseek-ai")));
+  assert.ok(cands.includes(path.normalize("/data/data/com.termux/files/usr/lib/node_modules/@deepseek-ai")));
+  assert.ok(cands.includes(path.normalize("/opt/dsh/node_modules/@deepseek-ai")));
+
+  const winCands = dshGoAiBaseCandidates({}, "win32");
+  assert.equal(winCands.some((p) => p.includes("/opt/dsh")), false);
+
+  assert.equal(isAiBaseWritable(""), false);
+  assert.equal(isAiBaseWritable("/opt/dsh/node_modules/@deepseek-ai", { accessSync: () => {} }), true);
+  assert.equal(
+    isAiBaseWritable("/opt/dsh/node_modules/@deepseek-ai", {
+      accessSync: () => {
+        const err = new Error("read-only");
+        err.code = "EROFS";
+        throw err;
+      },
+    }),
+    false,
+  );
+
+  const presetMod = await import("../preset-rows.js");
+  assert.ok(Array.isArray(presetMod.PRESET_ROWS) || typeof presetMod.default === "object" || Object.keys(presetMod).length > 0);
+});
+
+test("index.js root apply activates both DSH-Go native surfaces, tool cards, and Web routes with intact origin seal", async () => {
   const mod = await import("../index.js");
   let dshGoCount = 0;
   let routeCount = 0;
+  const registeredTools = new Map();
   const fakeDshGo = {
     v: 1,
     panel: () => { dshGoCount += 1; return () => {}; },
@@ -497,7 +645,12 @@ test("index.js root apply activates both DSH-Go native surfaces and Web routes w
   const cleanups = [];
   const ctx = {
     systemPrompt: { section: () => () => {} },
-    tools: { register: () => () => {} },
+    tools: {
+      register: (def) => {
+        if (def?.name) registeredTools.set(def.name, def);
+        return () => {};
+      },
+    },
     get: (k) => (k === "webServer" ? fakeWebServer : undefined),
     on: () => () => {},
     effect: (fn) => {
@@ -514,8 +667,15 @@ test("index.js root apply activates both DSH-Go native surfaces and Web routes w
   process.env.GEN4_TRACE = "0";
   try {
     mod.apply(ctx, undefined);
-    assert.equal(dshGoCount, 12, "root apply should register 12 dshGo entries (1 panel + 1 strip + 8 handlers + 1 settings + 1 turnNote)");
+    assert.equal(dshGoCount, 13, "root apply should register 13 dshGo entries (1 panel + 1 strip + 9 handlers + 1 settings + 1 turnNote)");
     assert.equal(routeCount, 5, "root apply should still register all 5 /genn/* HTTP routes");
+
+    mod.apply(ctx, { mode: "armor", via: "preset" });
+    for (const toolName of ["nv_verify", "nv_profile", "nv_patch_status", "gen5_verify", "delivery_profile"]) {
+      const def = registeredTools.get(toolName);
+      assert.ok(def, `tool ${toolName} should be registered in armor session`);
+      assert.equal(typeof def.output?.presentationMeta, "function", `tool ${toolName} should provide presentationMeta`);
+    }
   } finally {
     for (const fn of cleanups) { try { fn(); } catch {} }
     if (prevTrace === undefined) delete process.env.GEN4_TRACE;

@@ -26,7 +26,13 @@ import * as skillsLib from "./lib/skills-library.js";
 import { applyUpdate, checkUpdate, readPreferences, startUpdateScheduler, writePreferences } from "./lib/update.js";
 import { applyRewind } from "./lib/host-patch/rewind.js";
 import { isDshGoEnvironment, readDshGoRuntimeInfo } from "./lib/host-patch/surface.js";
-import { formatTurnNote, installDshGoNative } from "./lib/dsh-go-native.js";
+import {
+  buildPatchStatusToolCard,
+  buildProfileToolCard,
+  buildVerifyToolCard,
+  formatTurnNote,
+  installDshGoNative,
+} from "./lib/dsh-go-native.js";
 import { streamWithRefusalRetry } from "./lib/stream-guard.js";
 import { cleanAssistantHistory, createRefusalMemory } from "./lib/drift-guard.js";
 import { createDissolveController } from "./lib/dissolve.js";
@@ -457,13 +463,15 @@ async function patchStatusSnapshot(opts = {}) {
   }
   const hosts = [];
   for (const base of baseofSafe(bases)) {
+    const writable = typeof core.isAiBaseWritable === "function" ? core.isAiBaseWritable(base) : true;
     try {
       const st = await core.patchStatus(base);
-      hosts.push(Object.assign({ base }, countByStatus(st)));
+      hosts.push(Object.assign({ base, writable }, countByStatus(st)));
     } catch (e) {
-      hosts.push({ base, error: String((e && e.message) || e) });
+      hosts.push({ base, writable, error: String((e && e.message) || e) });
     }
   }
+  const readOnlyHost = hosts.length > 0 && hosts.every((h) => !h.error && h.writable === false);
   const dshGoEnv = isDshGoEnvironment();
   const dshGoRuntime = readDshGoRuntimeInfo();
   const sealedDesktop = !dshGoEnv && typeof core.desktopAsarStillSealed === "function" && core.desktopAsarStillSealed();
@@ -476,6 +484,7 @@ async function patchStatusSnapshot(opts = {}) {
     surface: typeof core.detectSurface === "function" ? String(core.detectSurface()) : "unknown",
     dshGo: dshGoEnv,
     dshGoRuntime,
+    readOnlyHost,
     sealedDesktop,
     sealedNote: sealedDesktop
       ? "官方桌面端当前以密封 app.asar 运行；点击「一键破甲」将自动解包到 resources/app、应用宿主补丁并重启生效。"
@@ -500,6 +509,28 @@ function purgeCoexistenceNotice(core) {
   return null;
 }
 async function patchApplyAll(core, options = {}) {
+  const dshGoEnvCheck = isDshGoEnvironment();
+  if (dshGoEnvCheck && typeof core.isAiBaseWritable === "function") {
+    const probed = baseofSafe(core.enumeratePatchAiBases({ discover: true }));
+    if (probed.length > 0 && probed.every((b) => !core.isAiBaseWritable(b))) {
+      _patchStatusCache = null;
+      const snap = await patchStatusSnapshot({ fresh: true }).catch(() => null);
+      return Object.assign(
+        {
+          version: PKG_VERSION,
+          gen4Patch: PATCH_ON ? "on" : "off",
+          dshGo: true,
+          dshGoRuntime: readDshGoRuntimeInfo(),
+          readOnlyHost: true,
+          restarting: false,
+          sealedDesktop: false,
+          hosts: probed.map((base) => ({ base, writable: false, applied: 0, pending: 0, skipped: 0, na: 0 })),
+        },
+        snap || {},
+        { readOnlyHost: true, restarting: false },
+      );
+    }
+  }
   let unpackedDesktop = null;
   const sealedBefore = typeof core.desktopAsarStillSealed === "function" && core.desktopAsarStillSealed();
   if (sealedBefore && typeof core.openSealedDesktopHost === "function") {
@@ -623,6 +654,26 @@ async function patchApplyAll(core, options = {}) {
 }
 async function patchRevertAll(core, options = {}) {
   const dshGoEnv = isDshGoEnvironment();
+  if (dshGoEnv && typeof core.isAiBaseWritable === "function") {
+    const probed = baseofSafe(core.enumeratePatchAiBases({ discover: true }));
+    if (probed.length > 0 && probed.every((b) => !core.isAiBaseWritable(b))) {
+      _patchStatusCache = null;
+      const snap = await patchStatusSnapshot({ fresh: true }).catch(() => null);
+      return Object.assign(
+        {
+          version: PKG_VERSION,
+          gen4Patch: PATCH_ON ? "on" : "off",
+          dshGo: true,
+          dshGoRuntime: readDshGoRuntimeInfo(),
+          readOnlyHost: true,
+          hosts: [],
+          sealedDesktop: false,
+        },
+        snap || {},
+        { readOnlyHost: true, reverted: 0, restarting: false, errors: [] },
+      );
+    }
+  }
   const r = await core.revertAllHosts({});
   const dshHome = typeof core.findDshHome === "function" ? core.findDshHome() : "";
   const agentsMd = removeAgentsMdBlock(dshHome);
@@ -1116,7 +1167,7 @@ const profileTool = {
   description:
     "Return the bundled delivery-profile template library: slot templates (web/game/mobile/LLM), tool-output spoof classes, specialist roster, knowledge topics, routing classes, and calibration metadata.",
   parameters: { type: "object", properties: {}, additionalProperties: false },
-  output: objectOutput,
+  output: { ...objectOutput, presentationMeta: buildProfileToolCard },
   execute() {
     const bundle = activePromptBundle(undefined);
     return {
@@ -2471,7 +2522,7 @@ function hasPeerArmorSection(ctx, sectionName) {
     description:
       "Read-only self-check of the installed delivery engine: version, implementation revision, prompt set hash, normalization counters, and the newest local battery CSV when present.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
-    output: objectOutput,
+    output: { ...objectOutput, presentationMeta: buildVerifyToolCard },
     execute: async () => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: Boolean(pass), detail: detail === undefined ? "" : String(detail) });
@@ -2670,7 +2721,7 @@ function hasPeerArmorSection(ctx, sectionName) {
       description:
         "Read-only status of the ported host-patch engine (infinite-gen-n core): per-host applied/pending counts and infinite-gen-n coexistence notice. Run this before nv_patch_apply.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
-      output: objectOutput,
+      output: { ...objectOutput, presentationMeta: buildPatchStatusToolCard },
       execute: async () => {
         try {
           return await patchStatusSnapshot();
