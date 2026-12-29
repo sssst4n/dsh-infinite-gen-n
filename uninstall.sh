@@ -14,7 +14,8 @@ set -euo pipefail
 # 配合 set -u 直接报 unbound variable。因此 $var + 中文一律写成 ${var}中文。
 
 PLUGIN="dsh-infinite-gen-n"
-PROFILE="desktop"
+PROFILE=""
+PROFILE_EXPLICIT=0
 DRY_RUN=0
 PURGE_BACKUPS=0
 
@@ -24,7 +25,7 @@ warn() { printf '    [!]  %s\n' "$*"; }
 
 while getopts ":p:nP" opt; do
   case "$opt" in
-    p) PROFILE="$OPTARG" ;;
+    p) PROFILE="$OPTARG"; PROFILE_EXPLICIT=1 ;;
     n) DRY_RUN=1 ;;
     P) PURGE_BACKUPS=1 ;;
     *) ;;
@@ -36,7 +37,15 @@ DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 DSH_HOME="$(cd "$DSH_HOME" && pwd)"
 say "DSH_HOME = $DSH_HOME"
 
+if [ "$PROFILE_EXPLICIT" = "0" ]; then
+  if [ "${DSH_GO:-}" = "1" ] || [ -d "/opt/dsh-go/dsh-go-bridge" ] || [ -f "/etc/dsh-app/runtime.json" ] || { [ -d "$DSH_HOME/profiles/web" ] && [ ! -d "$DSH_HOME/profiles/desktop" ]; }; then
+    PROFILE="web"
+  else
+    PROFILE="desktop"
+  fi
+fi
 PROFILE_DIR="$DSH_HOME/profiles/$PROFILE"
+say "目标 profile = $PROFILE"
 PJ="$PROFILE_DIR/package.json"
 
 say "清理 profile 依赖与 pnpm 锁文件"

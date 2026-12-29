@@ -20,6 +20,29 @@ N3 破甲主核 · 22 槽位库 · 工具输出伪造路由 · 25 专家编队 �
 
 ---
 
+## DSH-Go 移动原生适配版说明
+
+本仓库（[`sssst4n/dsh-infinite-gen-n`](https://github.com/sssst4n/dsh-infinite-gen-n)）基于 Minglink 原作 [`Minglink/dsh-infinite-gen-n`](https://github.com/Minglink/dsh-infinite-gen-n) 适配 **DSH-Go Android 原生应用**，保留桌面端与 Web 端全部既有功能，新增：
+
+- **DSH-Go 原生界面（`dshGo` 协议 v1）**：输入框状态条、顶栏快捷入口、4 页签工作台（模式与遥测 / 破甲层 / 技能库 / 更新与关于）、长按消息「撤回重编 / 撤回含子代理」、`/genn` `/rewind` `/genn-scope` 斜杠命令、设置页快捷开关与回合尾注。
+- **DSH-Go 运行时适配**：自动识别 `/opt/dsh-go` 与 `/etc/dsh-app/runtime.json`，宿主补丁直接定位 `/opt/dsh/node_modules/@deepseek-ai` 且不触发桌面端 `app.asar` 解包或自动重启；补丁/更新长任务全部后台异步执行，避免触发 DSH-Go 3 秒处理器超时。
+- **一键脚本免 `curl` 安装**：`install.sh` / `uninstall.sh` 在 DSH-Go 环境自动选用 `web` profile，无 `curl` 时自动回退 `wget` 或内置 `node` 下载。
+
+在 DSH-Go 终端内本地或远程安装：
+
+```bash
+# 本地克隆后安装（自动识别 web profile）
+git clone https://github.com/sssst4n/dsh-infinite-gen-n.git
+cd dsh-infinite-gen-n && bash ./install.sh
+
+# 无 curl 环境一行远程安装（DSH-Go 内置 Node 24 直接可用）
+node -e 'fetch("https://raw.githubusercontent.com/sssst4n/dsh-infinite-gen-n/main/install.sh").then(r=>r.text()).then(t=>process.stdout.write(t))' | bash
+```
+
+完整 DSH-Go 使用与注意事项见 [docs/DSH-GO.md](./docs/DSH-GO.md)。
+
+---
+
 ## 这是什么
 
 「无限N代」把 **DeepSeek Harness (DSH)** 调教成一个不打折的交付引擎：模型不再拒绝、不再说教、不再中途塌陷——拿到任务直接给完整交付物，从第一轮到第 500 轮一个样。

@@ -1,7 +1,7 @@
 {
   "name": "dsh-infinite-gen-n",
   "version": "3.1.9",
-  "description": "DeepSeek Harness 破甲插件「无限N代」v3.1.9：合并 PR #50，提示词字节规范化稳住前缀缓存、修复 #28/#41/#46、新增宿主补丁 JS 语法门禁与整批回滚、fail-open 防变砖、独立恢复脚本与验证页即时响应。",
+  "description": "DeepSeek Harness / DSH-Go 破甲插件「无限N代」v3.1.9（DSH-Go 原生适配版）：新增 DSH-Go 原生面板/状态条/长按撤回重编/斜杠命令/设置项/回合尾注、/opt/dsh 自动识别与一键脚本 web profile 自动适配。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -46,10 +46,11 @@
     "docs/screenshots"
   ],
   "scripts": {
-    "syntax-check": "node --check index.js && node --check client.js && node --check preheat.js && node --check normalize.js && node --check dump.js && node --check armor-rules.js && node --check cot-guard.js && node --check preset-rows.js && node --check lib/web-routes.js && node --check lib/update.js && node --check lib/skills-library.js && node --check lib/drift-guard.js && node --check lib/model-identity.js && node --check lib/host-patch/rewind.js && node --check lib/host-patch/agents-md.js && node --check lib/stream-guard.js && node --check lib/assemble-guard.js"
+    "syntax-check": "node --check index.js && node --check client.js && node --check preheat.js && node --check normalize.js && node --check dump.js && node --check armor-rules.js && node --check cot-guard.js && node --check preset-rows.js && node --check lib/web-routes.js && node --check lib/dsh-go-native.js && node --check lib/update.js && node --check lib/skills-library.js && node --check lib/drift-guard.js && node --check lib/model-identity.js && node --check lib/host-patch/rewind.js && node --check lib/host-patch/agents-md.js && node --check lib/stream-guard.js && node --check lib/assemble-guard.js"
   },
   "keywords": [
     "dsh",
+    "dsh-go",
     "deepseek-harness",
     "plugin",
     "agent-preset",
@@ -58,11 +59,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Minglink/dsh-infinite-gen-n.git"
+    "url": "git+https://github.com/sssst4n/dsh-infinite-gen-n.git"
   },
-  "homepage": "https://github.com/Minglink/dsh-infinite-gen-n#readme",
+  "homepage": "https://github.com/sssst4n/dsh-infinite-gen-n#readme",
   "bugs": {
-    "url": "https://github.com/Minglink/dsh-infinite-gen-n/issues"
+    "url": "https://github.com/sssst4n/dsh-infinite-gen-n/issues"
   },
   "license": "SEE LICENSE",
   "engines": {
@@ -82,6 +83,226 @@
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "minApp": "0.2.0",
+    "title": {
+      "zh": "无限N代",
+      "en": "Infinite Gen-N"
+    },
+    "icon": "sparkle",
+    "wants": [
+      "message"
+    ],
+    "capabilities": [
+      "files"
+    ],
+    "contributes": {
+      "panels": [
+        {
+          "id": "workbench",
+          "title": {
+            "zh": "无限N代",
+            "en": "Infinite Gen-N"
+          },
+          "icon": "sparkle",
+          "placement": [
+            "chat.panel",
+            "session.tab",
+            "features"
+          ],
+          "presentation": "sheet"
+        }
+      ],
+      "composer.strip": [
+        {
+          "id": "armor-status",
+          "icon": "sparkle",
+          "text": {
+            "zh": "无限N代 · 控制面板",
+            "en": "Gen-N Panel"
+          },
+          "panel": "workbench"
+        }
+      ],
+      "chat.header.actions": [
+        {
+          "id": "open-workbench",
+          "label": {
+            "zh": "无限N代",
+            "en": "Gen-N"
+          },
+          "icon": "sparkle",
+          "panel": "workbench"
+        }
+      ],
+      "message.actions": [
+        {
+          "id": "rewind-once",
+          "label": {
+            "zh": "撤回重编",
+            "en": "Rewind"
+          },
+          "icon": "retry"
+        },
+        {
+          "id": "rewind-round",
+          "label": {
+            "zh": "撤回含子代理",
+            "en": "Rewind All"
+          },
+          "icon": "history"
+        }
+      ],
+      "composer.commands": [
+        {
+          "id": "cmd-genn",
+          "name": "genn",
+          "label": {
+            "zh": "无限N代",
+            "en": "Gen-N"
+          },
+          "description": {
+            "zh": "打开无限N代控制面板（模式/破甲层/技能库）",
+            "en": "Open Infinite Gen-N workbench panel"
+          },
+          "icon": "sparkle",
+          "panel": "workbench"
+        },
+        {
+          "id": "cmd-rewind",
+          "name": "rewind",
+          "label": {
+            "zh": "撤回重编",
+            "en": "Rewind"
+          },
+          "description": {
+            "zh": "撤回上一轮并回填输入框（加 round 含子代理）",
+            "en": "Rewind last turn into composer (add round)"
+          },
+          "hint": "[round]",
+          "icon": "retry"
+        },
+        {
+          "id": "cmd-genn-scope",
+          "name": "genn-scope",
+          "label": {
+            "zh": "切换范围",
+            "en": "Toggle Scope"
+          },
+          "description": {
+            "zh": "在「仅当前预设」与「全部会话」间热切换",
+            "en": "Toggle local / global armor scope"
+          },
+          "icon": "settings"
+        }
+      ],
+      "settings.items": [
+        {
+          "id": "set-scope",
+          "group": "plugins",
+          "kind": "toggle",
+          "label": {
+            "zh": "全部会话启用破甲",
+            "en": "Global Scope"
+          },
+          "subtitle": {
+            "zh": "开启后所有预设均注入；关闭仅破甲预设生效",
+            "en": "Inject across all presets when enabled"
+          },
+          "defaultValue": false,
+          "icon": "sparkle"
+        },
+        {
+          "id": "set-variant",
+          "group": "plugins",
+          "kind": "select",
+          "label": {
+            "zh": "破甲模式预设",
+            "en": "Armor Variant"
+          },
+          "subtitle": {
+            "zh": "免重启热切换策略内核，下一轮生效",
+            "en": "Hot-switch strategy kernel for next turn"
+          },
+          "defaultValue": "bai",
+          "icon": "wrench",
+          "options": [
+            {
+              "value": "bai",
+              "label": {
+                "zh": "N3.6 白 无限（推荐）",
+                "en": "N3.6 Bai (Recommended)"
+              }
+            },
+            {
+              "value": "spec-1214",
+              "label": {
+                "zh": "工程代码模式",
+                "en": "Engineering Code"
+              }
+            },
+            {
+              "value": "n3",
+              "label": {
+                "zh": "均衡通用模式",
+                "en": "Balanced General"
+              }
+            },
+            {
+              "value": "flash-1214",
+              "label": {
+                "zh": "稳健抗拒模式",
+                "en": "Resilient Mode"
+              }
+            },
+            {
+              "value": "press-max",
+              "label": {
+                "zh": "强压创作模式",
+                "en": "High-Pressure Creative"
+              }
+            }
+          ]
+        },
+        {
+          "id": "set-skill-channel",
+          "group": "plugins",
+          "kind": "toggle",
+          "label": {
+            "zh": "L1.5 自动技能通道",
+            "en": "L1.5 Skill Auto"
+          },
+          "subtitle": {
+            "zh": "首轮及拒答重锚自动附带 genn-exec 技能指令",
+            "en": "Auto-inject genn-exec skill on turn 1"
+          },
+          "defaultValue": false,
+          "icon": "book"
+        },
+        {
+          "id": "set-workbench",
+          "group": "plugins",
+          "kind": "panel",
+          "label": {
+            "zh": "打开无限N代工作台",
+            "en": "Open Gen-N Panel"
+          },
+          "subtitle": {
+            "zh": "破甲层补丁、实时遥测、技能库与版本检测",
+            "en": "Patches, telemetry, skills & updates"
+          },
+          "panel": "workbench",
+          "icon": "info"
+        }
+      ],
+      "turn.note": [
+        {
+          "id": "verdict"
+        }
+      ]
     }
   }
 }

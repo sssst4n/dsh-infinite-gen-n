@@ -23,7 +23,10 @@ import {
 } from "./lib/host-patch/official-update.js";
 import { registerGenNRoutes } from "./lib/web-routes.js";
 import * as skillsLib from "./lib/skills-library.js";
-import { startUpdateScheduler } from "./lib/update.js";
+import { applyUpdate, checkUpdate, readPreferences, startUpdateScheduler, writePreferences } from "./lib/update.js";
+import { applyRewind } from "./lib/host-patch/rewind.js";
+import { isDshGoEnvironment, readDshGoRuntimeInfo } from "./lib/host-patch/surface.js";
+import { formatTurnNote, installDshGoNative } from "./lib/dsh-go-native.js";
 import { streamWithRefusalRetry } from "./lib/stream-guard.js";
 import { cleanAssistantHistory, createRefusalMemory } from "./lib/drift-guard.js";
 import { createDissolveController } from "./lib/dissolve.js";
@@ -461,7 +464,9 @@ async function patchStatusSnapshot(opts = {}) {
       hosts.push({ base, error: String((e && e.message) || e) });
     }
   }
-  const sealedDesktop = typeof core.desktopAsarStillSealed === "function" && core.desktopAsarStillSealed();
+  const dshGoEnv = isDshGoEnvironment();
+  const dshGoRuntime = readDshGoRuntimeInfo();
+  const sealedDesktop = !dshGoEnv && typeof core.desktopAsarStillSealed === "function" && core.desktopAsarStillSealed();
   const dshHome = typeof core.findDshHome === "function" ? core.findDshHome() : "";
   const val = {
     ok: true,
@@ -469,6 +474,8 @@ async function patchStatusSnapshot(opts = {}) {
     engine: "infinite-gen-n core (ported to dsh-infinite-gen-n)",
     gen4Patch: PATCH_ON ? "on" : "off",
     surface: typeof core.detectSurface === "function" ? String(core.detectSurface()) : "unknown",
+    dshGo: dshGoEnv,
+    dshGoRuntime,
     sealedDesktop,
     sealedNote: sealedDesktop
       ? "官方桌面端当前以密封 app.asar 运行；点击「一键破甲」将自动解包到 resources/app、应用宿主补丁并重启生效。"
@@ -574,20 +581,23 @@ async function patchApplyAll(core, options = {}) {
       }
     }
   }
-  const sealedAfter = typeof core.desktopAsarStillSealed === "function" && core.desktopAsarStillSealed();
+  const dshGoEnv = isDshGoEnvironment();
+  const sealedAfter = !dshGoEnv && typeof core.desktopAsarStillSealed === "function" && core.desktopAsarStillSealed();
   const desktopHostAvailable =
-    sealedAfter ||
-    (typeof core.canRestartDesktop === "function" && core.canRestartDesktop({ hosts })) ||
-    hosts.some((h) => /[\\/]resources[\\/]app(?:[\\/]|$)/i.test(String((h && h.base) || "")));
+    !dshGoEnv &&
+    (sealedAfter ||
+      (typeof core.canRestartDesktop === "function" && core.canRestartDesktop({ hosts })) ||
+      hosts.some((h) => /[\\/]resources[\\/]app(?:[\\/]|$)/i.test(String((h && h.base) || ""))));
   const shouldRestart = Boolean(
-    options.allowRestart &&
+    !dshGoEnv &&
+      options.allowRestart &&
       desktopHostAvailable &&
       hosts.some((h) => !h.error) &&
       (typeof core.restartDesktopHost === "function" || typeof core.restartSealedDesktopIfNeeded === "function"),
   );
   _patchStatusCache = null;
   try {
-    const exe = findDesktopAppExecutable();
+    const exe = !dshGoEnv ? findDesktopAppExecutable() : null;
     if (exe) {
       clearUpgradeMarker(exe);
       clearStaleExtractedApps(exe);
@@ -598,6 +608,8 @@ async function patchApplyAll(core, options = {}) {
   return {
     version: PKG_VERSION,
     gen4Patch: PATCH_ON ? "on" : "off",
+    dshGo: dshGoEnv,
+    dshGoRuntime: readDshGoRuntimeInfo(),
     hosts,
     unpacked: Boolean(unpackedDesktop && unpackedDesktop.extracted),
     sealedDesktop: sealedAfter,
@@ -610,12 +622,14 @@ async function patchApplyAll(core, options = {}) {
   };
 }
 async function patchRevertAll(core, options = {}) {
+  const dshGoEnv = isDshGoEnvironment();
   const r = await core.revertAllHosts({});
   const dshHome = typeof core.findDshHome === "function" ? core.findDshHome() : "";
   const agentsMd = removeAgentsMdBlock(dshHome);
   const reverted = (r.reverted || []).length;
   const shouldRestart = Boolean(
-    options.allowRestart &&
+    !dshGoEnv &&
+      options.allowRestart &&
       reverted > 0 &&
       typeof core.canRestartDesktop === "function" &&
       core.canRestartDesktop({}) &&
@@ -881,6 +895,7 @@ function writeSettingsFile(patch, by = "badge") {
       skillChannel: nextSkillChannel,
       mtimeMs: statSync(SCOPE_FILE).mtimeMs,
     };
+    notifyStateChange();
     return true;
   } catch (error) {
     console.error("[dsh-infinite-gen-n] 写设置文件失败:", error);
@@ -1657,15 +1672,114 @@ function sameOrigin(req) {
   }
 }
 
-function registerScopeRoute(ctx, config) {
-  // webServer 不是硬依赖：headless 等没有 Web 服务的宿主下，插件必须照常激活，
-  // 只是徽标点击不可用（设置文件/环境变量仍然生效）。故用软注入 + 幂等标志。
-  if (scopeRouteRegistered) return true;
+// DSH-Go 原生订阅联动：设置变更与每轮判分尾注（纯内存，不落盘）。
+const STATE_CHANGE_LISTENERS = new Set();
+function notifyStateChange() {
+  for (const fn of [...STATE_CHANGE_LISTENERS]) {
+    try { fn(); } catch {}
+  }
+}
+function subscribeStateChange(fn) {
+  if (typeof fn !== "function") return () => {};
+  STATE_CHANGE_LISTENERS.add(fn);
+  return () => { STATE_CHANGE_LISTENERS.delete(fn); };
+}
+
+const TURN_VERDICT_LISTENERS = new Set();
+const TURN_VERDICTS = new Map(); // sessionId -> { turnNo, notes: { [turn]: { text, tone } }, streamRecovered }
+const MAX_VERDICT_SESSIONS = 16;
+const MAX_VERDICT_TURNS = 64;
+function verdictBucket(sid) {
+  if (!sid) return null;
+  let b = TURN_VERDICTS.get(sid);
+  if (!b) {
+    if (TURN_VERDICTS.size >= MAX_VERDICT_SESSIONS) {
+      TURN_VERDICTS.delete(TURN_VERDICTS.keys().next().value);
+    }
+    b = { turnNo: 0, notes: {}, streamRecovered: false };
+    TURN_VERDICTS.set(sid, b);
+  }
+  return b;
+}
+function recordTurnVerdict(sid, note) {
+  if (!sid || !note) return;
+  const b = verdictBucket(sid);
+  const turn = b.turnNo > 0 ? b.turnNo : Object.keys(b.notes).length + 1;
+  b.notes[String(turn)] = note;
+  const keys = Object.keys(b.notes).sort((a, c) => Number(a) - Number(c));
+  for (const k of keys.slice(0, Math.max(0, keys.length - MAX_VERDICT_TURNS))) delete b.notes[k];
+  for (const fn of [...TURN_VERDICT_LISTENERS]) {
+    try { fn(sid); } catch {}
+  }
+}
+function getTurnVerdicts(sid) {
+  const b = sid ? TURN_VERDICTS.get(sid) : null;
+  return b ? { ...b.notes } : {};
+}
+function subscribeTurnVerdicts(fn) {
+  if (typeof fn !== "function") return () => {};
+  TURN_VERDICT_LISTENERS.add(fn);
+  return () => { TURN_VERDICT_LISTENERS.delete(fn); };
+}
+
+function sessionIdOfSession(session) {
+  if (!session || typeof session !== "object") return "";
+  for (const c of [session.id, session.sessionId, session.header?.id, session.header?.sessionId, session.meta?.id]) {
+    if (typeof c === "string" && c) return c;
+  }
+  return "";
+}
+
+function isArmorSessionForCtx(ctx, sid) {
+  if (!sid) return false;
+  if (ACTIVE_ARMOR_SESSIONS.has(sid)) return true;
+  try {
+    const sessions = ctx.get("sessions");
+    const live = sessions?.get?.(sid);
+    const preset = String(live?.header?.agentPreset || live?.header?.preset || live?.agentPreset || "");
+    if (preset === "armor" || /^armor(?:-|$)/.test(preset)) return true;
+  } catch {}
+  return false;
+}
+
+function resolveFallbackSessionIdForCtx(ctx) {
+  try {
+    for (const svcName of ["sessions", "sessionStore"]) {
+      let store;
+      try { store = ctx.get(svcName); } catch { store = undefined; }
+      if (!store) continue;
+      const entries = typeof store.values === "function"
+        ? [...store.values()]
+        : typeof store.entries === "function"
+          ? [...store.entries()].map(([id, s]) => Object.assign({ id }, s))
+          : [];
+      let bestId = "";
+      let bestSeq = -1;
+      for (const s of entries) {
+        if (!s) continue;
+        const id = sessionIdOfSession(s);
+        if (!id) continue;
+        const header = s.header || s.meta || null;
+        if (header && (header.kind === "subagent" || header.origin === "subagent" || header.parentSessionId || header.parentSession)) continue;
+        const seq = Number(s.lastSeq ?? s.seq ?? s.updatedAt ?? 0);
+        if (seq >= bestSeq) {
+          bestSeq = seq;
+          bestId = id;
+        }
+      }
+      if (bestId) return bestId;
+    }
+  } catch {}
+  return "";
+}
+
+function createStateBuilders(config) {
   let _healthWarmStarted = false;
   const quickHostHealth = () => {
+    const dshGoEnv = isDshGoEnvironment();
     let sealedDesktop = false;
     try {
-      sealedDesktop = Boolean(typeof patchCore.desktopAsarStillSealed === "function" && patchCore.desktopAsarStillSealed());
+      sealedDesktop = !dshGoEnv && Boolean(typeof patchCore.desktopAsarStillSealed === "function" && patchCore.desktopAsarStillSealed());
     } catch { /* ignore */ }
     let pendingPatches = null;
     try {
@@ -1681,7 +1795,7 @@ function registerScopeRoute(ctx, config) {
         setTimeout(() => { patchStatusSnapshot().catch(() => {}); }, 800);
       }
     } catch { /* ignore */ }
-    return { sealedDesktop, pendingPatches };
+    return { sealedDesktop, pendingPatches, dshGoEnv };
   };
   const buildScopeState = (extra) => {
     const bundle = activePromptBundle(config);
@@ -1698,6 +1812,8 @@ function registerScopeRoute(ctx, config) {
         envEffort: envEffort() === undefined ? null : envEffort(),
         sealedDesktop: health.sealedDesktop,
         pendingPatches: health.pendingPatches,
+        dshGo: health.dshGoEnv,
+        dshGoRuntime: health.dshGoEnv ? readDshGoRuntimeInfo() : null,
         file: SCOPE_FILE,
         version: PKG_VERSION,
         implementationRevision: IMPLEMENTATION_REVISION,
@@ -1729,6 +1845,14 @@ function registerScopeRoute(ctx, config) {
       extra || {},
     );
   };
+  return { buildScopeState, buildSkillsState };
+}
+
+function registerScopeRoute(ctx, config, builders) {
+  // webServer 不是硬依赖：headless 等没有 Web 服务的宿主下，插件必须照常激活，
+  // 只是徽标点击不可用（设置文件/环境变量仍然生效）。故用软注入 + 幂等标志。
+  if (scopeRouteRegistered) return true;
+  const { buildScopeState, buildSkillsState } = builders || createStateBuilders(config);
   try {
     const ok = registerGenNRoutes(ctx, {
       sameOrigin,
@@ -1748,9 +1872,21 @@ function registerScopeRoute(ctx, config) {
       patchRevertAll,
       patchCore,
       buildSkillsState,
-      skillsToggle: (name, enabled) => skillsLib.setSkillEnabled(name, enabled, { builtin: GENN_LAYERED_SKILLS }),
-      skillsImport: (input) => skillsLib.importSkillZip(input, { builtin: GENN_LAYERED_SKILLS }),
-      skillsRemove: (name) => skillsLib.removeSkill(name),
+      skillsToggle: (name, enabled) => {
+        const res = skillsLib.setSkillEnabled(name, enabled, { builtin: GENN_LAYERED_SKILLS });
+        notifyStateChange();
+        return res;
+      },
+      skillsImport: async (input) => {
+        const res = await skillsLib.importSkillZip(input, { builtin: GENN_LAYERED_SKILLS });
+        notifyStateChange();
+        return res;
+      },
+      skillsRemove: (name) => {
+        const res = skillsLib.removeSkill(name);
+        notifyStateChange();
+        return res;
+      },
     });
     if (ok) scopeRouteRegistered = true;
     return ok;
@@ -1806,6 +1942,10 @@ function registerStreamGuardListener(ctx, config, { isRoot = false } = {}) {
         RUNTIME_TELEMETRY.stream.recovered += 1;
         RUNTIME_TELEMETRY.stream.lastRecoveredAt = new Date().toISOString();
         REFUSAL_MEMORY.recordSuccess(streamUserText);
+        if (typeof options?.sessionId === "string" && options.sessionId) {
+          const b = verdictBucket(options.sessionId);
+          if (b) b.streamRecovered = true;
+        }
         trace("stream-recovered", `#${attempt} frame=${frame}`);
       },
       onExhausted: ({ head }) => {
@@ -1838,12 +1978,99 @@ function applyPlugin(ctx, config) {
   // 预设卡片在任何实例下都登记：常驻实例负责把「破甲模式」挂进预设选择器。
   declareArmorPreset(ctx);
   if (!presetInstance) {
+    const stateBuilders = createStateBuilders(config);
     // webServer 可能晚于本插件就绪：软等它，等不到也不影响激活（只影响徽标点击）。
-    registerScopeRoute(ctx, config);
+    registerScopeRoute(ctx, config, stateBuilders);
     try {
-      if (typeof ctx.inject === "function") ctx.inject(["webServer"], () => { registerScopeRoute(ctx, config); });
+      if (typeof ctx.inject === "function") ctx.inject(["webServer"], () => { registerScopeRoute(ctx, config, stateBuilders); });
     } catch {
       // 宿主子集没有 inject：靠上面的直接尝试
+    }
+
+    // DSH-Go 原生界面适配（仅在 dsh-go-bridge 提供 dshGo 服务时挂载，桌面端/纯 Web 零副作用）。
+    try {
+      if (typeof ctx.on === "function") {
+        const disposeSessionVerdict = ctx.on("session/event", (session, event) => {
+          try {
+            if (!event || typeof event !== "object") return;
+            const sid = sessionIdOfSession(session);
+            if (!sid) return;
+            if (event.type === "turn/start") {
+              const b = verdictBucket(sid);
+              const n = Number(event.data?.turn);
+              if (b && Number.isFinite(n) && n > 0) b.turnNo = Math.floor(n);
+              if (b) b.streamRecovered = false;
+              return;
+            }
+            if (event.type === "assistant/message") {
+              const active = resolveScope(config) === "global" || isArmorSessionForCtx(ctx, sid);
+              if (!active) return;
+              const text = armorTextOf(event?.data?.message?.content ?? event?.data?.content);
+              if (!text.trim()) return;
+              const proj = armorProjectionApply({ running: false, verdict: null, words: [], partial: false, wm: null }, event);
+              const b = verdictBucket(sid);
+              const recovered = Boolean(b && b.streamRecovered);
+              if (b) b.streamRecovered = false;
+              const note = formatTurnNote(proj?.verdict, recovered);
+              if (note) recordTurnVerdict(sid, note);
+            }
+          } catch {}
+        });
+        if (typeof disposeSessionVerdict === "function") {
+          ctx.effect(() => () => { try { disposeSessionVerdict(); } catch {} }, "infinite-gen-n: dshgo turn verdicts");
+        }
+      }
+      const stopDshGo = installDshGoNative(ctx, {
+        originSealOk: _originSealOk,
+        buildScopeState: stateBuilders.buildScopeState,
+        writeScopeFile,
+        resolveScope: () => resolveScope(config),
+        resolveVariant: () => resolveVariant(config),
+        resolveLowDefault: () => resolveLowDefault(config),
+        resolveOffRescue: () => resolveOffRescue(config),
+        effectiveLowDefault: () => effectiveLowDefault(config),
+        envScope,
+        envVariant,
+        envEffort,
+        envSkillChannel,
+        patchStatusSnapshot,
+        patchApplyAll,
+        patchRevertAll,
+        patchCore,
+        patchEnabled: PATCH_ON,
+        buildSkillsState: stateBuilders.buildSkillsState,
+        skillsToggle: (name, enabled) => {
+          const res = skillsLib.setSkillEnabled(name, enabled, { builtin: GENN_LAYERED_SKILLS });
+          notifyStateChange();
+          return res;
+        },
+        skillsImport: async (input) => {
+          const res = await skillsLib.importSkillZip(input, { builtin: GENN_LAYERED_SKILLS });
+          notifyStateChange();
+          return res;
+        },
+        skillsRemove: (name) => {
+          const res = skillsLib.removeSkill(name);
+          notifyStateChange();
+          return res;
+        },
+        checkUpdate,
+        applyUpdate,
+        readPreferences,
+        writePreferences,
+        applyRewind,
+        resolveFallbackSessionId: () => resolveFallbackSessionIdForCtx(ctx),
+        isArmorSession: (sid) => isArmorSessionForCtx(ctx, sid),
+        getTurnVerdicts,
+        subscribeStateChange,
+        subscribeTurnVerdicts,
+        trace,
+      });
+      if (typeof stopDshGo === "function") {
+        ctx.effect(() => () => { try { stopDshGo(); } catch {} }, "infinite-gen-n: dshgo native");
+      }
+    } catch (e) {
+      trace("dshgo-native-init-err", String((e && e.message) || e));
     }
   }
 

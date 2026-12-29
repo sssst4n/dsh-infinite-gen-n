@@ -1,0 +1,55 @@
+# DSH-Go 原生适配说明
+
+本分支面向 **DSH-Go Android 客户端**（`dsh-go-bridge` v0.5+ / `dshGo` 原生插件协议 v1），在保留桌面端与 Web 端 `client.js` 全部功能的前提下，补齐了 DSH-Go 原生 UI、`/opt/dsh` 宿主路径识别与移动端安装脚本。
+
+衍生自 Minglink 原作「无限N代（dsh-infinite-gen-n）」：
+- 上游仓库：https://github.com/Minglink/dsh-infinite-gen-n
+- 适配仓库：https://github.com/sssst4n/dsh-infinite-gen-n
+- 交流社区：https://openorigin.link/ · QQ 群 `636681525`
+
+## 原生入口一览
+
+安装并在 DSH-Go 内重启服务后，可在以下位置直接使用：
+
+| 入口 | 位置 | 作用 |
+| --- | --- | --- |
+| 输入框状态条 | 对话输入框上方 | 实时显示破甲开关、生效范围与当前模式，点按直达控制面板 |
+| 顶栏按钮 | 聊天页顶部操作栏 | 点按打开「无限N代」控制面板 |
+| 4 页签工作台 | 聊天面板 / 会话页签 / 功能入口 | 模式与遥测、破甲层补丁、技能库（含 `.zip` 导入）、更新与关于 |
+| 长按消息菜单 | 助手回复长按菜单 | 「撤回重编」与「撤回含子代理」，原文自动回填输入框（超过 2000 字自动复制） |
+| 斜杠命令 | 输入框输入 `/` | `/genn` 打开面板、`/rewind [round]` 撤回重编、`/genn-scope` 热切换范围 |
+| App 设置页 | 设置 → 插件 | 快捷切换全部会话范围、5 模式内核、L1.5 技能通道或打开工作台 |
+| 回合尾注 | 每轮回复底部 | 标注本轮交付状态（破甲已交付 / 已抢救交付 / 需复核 / 检测到拒答） |
+
+## 安装与卸载
+
+在 DSH-Go 终端执行，脚本会自动检测 `/opt/dsh-go` 并默认使用 `web` profile：
+
+```bash
+# 方式一：本地仓库安装（推荐）
+git clone https://github.com/sssst4n/dsh-infinite-gen-n.git
+cd dsh-infinite-gen-n
+bash ./install.sh
+
+# 方式二：无 curl 环境的远程安装（使用 DSH-Go 内置 Node）
+node -e 'fetch("https://raw.githubusercontent.com/sssst4n/dsh-infinite-gen-n/main/install.sh").then(r=>r.text()).then(t=>process.stdout.write(t))' | bash
+
+# 卸载（不删除聊天记录与凭证）
+bash ./uninstall.sh
+```
+
+安装完成后，在 DSH-Go App 内重启服务（或划掉 App 重新打开）即可生效。
+
+## 破甲层与 DSH-Go 运行时注意事项
+
+1. DSH-Go 运行在已解包的 `/opt/dsh/node_modules/@deepseek-ai`，不存在桌面端 `app.asar` 密封包，因此不会执行解包或桌面端自动重启。
+2. 在「破甲层」页签点「应用破甲补丁」或「还原补丁」前会弹出二次确认；任务在后台异步执行（避免触发 DSH-Go 3 秒接口超时），完成后会自动刷新状态。
+3. 补丁应用前会自动写入 `.infinite-gen-n.bak` 备份；落盘后需手动在 DSH-Go App 内重启服务生效。
+4. DSH-Go 升级内置运行时会覆盖 `/opt/dsh`，升级后回到「破甲层」重新应用一次即可。
+5. 本分支默认从 `sssst4n/dsh-infinite-gen-n` 检查更新，避免误用未适配 DSH-Go 的上游包覆盖原生界面；如需切换更新源，可设置环境变量 `GEN4_REPO=owner/repo`。
+
+## 技能库 `.zip` 导入
+
+- 支持文件选择器的 DSH-Go 版本：在「技能库」页签点「选 .zip 导入技能」直接从手机选取压缩包。
+- 旧版或无文件选择器时：在页面底部表单输入本机 `.zip` 绝对路径（例如 `/sdcard/Download/my-skill.zip`）提交导入。
+- 导入后的技能默认关闭，点击列表项即可热启用（约 3 秒内注册生效，无需重启）。

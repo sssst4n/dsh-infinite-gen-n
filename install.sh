@@ -17,9 +17,10 @@ set -euo pipefail
 # 配合 set -u 直接报 unbound variable。因此 $var + 中文一律写成 ${var}中文。
 
 PLUGIN="dsh-infinite-gen-n"
-REPO="${GEN4_REPO:-Minglink/dsh-infinite-gen-n}"
+REPO="${GEN4_REPO:-sssst4n/dsh-infinite-gen-n}"
 VERSION=""
-PROFILE="desktop"
+PROFILE=""
+PROFILE_EXPLICIT=0
 DRY_RUN=0
 FORCE=0
 NO_BACKUP=0
@@ -35,7 +36,7 @@ die()  { printf '    [X]  %s\n' "$*" >&2; exit 3; }
 while getopts ":v:p:f:r:lnN" opt; do
   case "$opt" in
     v) VERSION="$OPTARG" ;;
-    p) PROFILE="$OPTARG" ;;
+    p) PROFILE="$OPTARG"; PROFILE_EXPLICIT=1 ;;
     f) LOCAL_ZIP="$OPTARG" ;;
     r) RESTORE="$OPTARG" ;;
     l) LIST_BACKUPS=1 ;;
@@ -44,6 +45,40 @@ while getopts ":v:p:f:r:lnN" opt; do
     *) ;;
   esac
 done
+
+is_dsh_go() {
+  [ "${DSH_GO:-}" = "1" ] || [ -d "/opt/dsh-go/dsh-go-bridge" ] || [ -f "/etc/dsh-app/runtime.json" ]
+}
+
+download_file() {
+  local url="$1" dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 -o "$dest" "$url"
+    return $?
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    wget -q -O "$dest" "$url"
+    return $?
+  fi
+  local node_bin=""
+  node_bin="$(find_node_bin 2>/dev/null || true)"
+  if [ -n "$node_bin" ]; then
+    "$node_bin" - "$url" "$dest" <<'NODE'
+const fs = require('node:fs');
+const [url, dest] = process.argv.slice(2);
+(async () => {
+  const res = await fetch(url, { redirect: 'follow', headers: { 'user-agent': 'dsh-infinite-gen-n-installer' } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+})().catch((e) => {
+  console.error(String((e && e.message) || e));
+  process.exit(1);
+});
+NODE
+    return $?
+  fi
+  return 1
+}
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -145,7 +180,7 @@ find_node_bin() {
     command -v node
     return 0
   fi
-  for nbin in /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.volta/bin/node" "$HOME/.asdf/shims/node" "$HOME/.local/share/mise/shims/node"; do
+  for nbin in /opt/node/bin/node /opt/homebrew/bin/node /usr/local/bin/node "$HOME/.volta/bin/node" "$HOME/.asdf/shims/node" "$HOME/.local/share/mise/shims/node"; do
     if [ -x "$nbin" ]; then
       printf '%s\n' "$nbin"
       return 0
@@ -203,9 +238,17 @@ if [ "$LIST_BACKUPS" = "1" ]; then
   exit 0
 fi
 
-# ---- 2. 插件目录与 profile ----
+# ---- 2. 插件目录与 profile（DSH-Go 自动选 web profile）----
+if [ "$PROFILE_EXPLICIT" = "0" ]; then
+  if is_dsh_go || { [ -d "$DSH_HOME/profiles/web" ] && [ ! -d "$DSH_HOME/profiles/desktop" ]; }; then
+    PROFILE="web"
+  else
+    PROFILE="desktop"
+  fi
+fi
 PROFILE_DIR="$DSH_HOME/profiles/$PROFILE"
-[ -d "$PROFILE_DIR" ] || die "profile 不存在：${PROFILE_DIR}（用 -p 指定，如 desktop）"
+[ -d "$PROFILE_DIR" ] || die "profile 不存在：${PROFILE_DIR}（用 -p 指定，如 web 或 desktop）"
+say "目标 profile = $PROFILE$(is_dsh_go && printf '（已检测到 DSH-Go 环境）')"
 PLUGIN_DIR="$DSH_HOME/plugins/$PLUGIN"
 TARGETS=("$PLUGIN_DIR")
 
@@ -237,9 +280,13 @@ install_from_dir() {
   [ -f "${TARGETS[0]}/package.json" ] && cur="$(json_version "${TARGETS[0]}/package.json")"
   say "安装 v${ver}（当前 ${cur:-未安装}）"
   if [ "$cur" = "$ver" ] && [ "$FORCE" = "0" ]; then
-    # 仍需检查 profile 是否登记；已登记才安全跳过，否则继续修复 profile。
-    if [ -f "$PROFILE_DIR/package.json" ] && grep -q '"dsh-infinite-gen-n"' "$PROFILE_DIR/package.json"; then
-      ok "已是最新 v${ver}，跳过（要强制覆盖加 -N）"; return 0
+    # 同版本号时还需核对 index.js 哈希、dshGo 清单与原生模块，确保从上游版升级到 DSH-Go 适配版不被误跳过。
+    local cur_sha=""
+    [ -f "${TARGETS[0]}/index.js" ] && cur_sha="$(sha256 "${TARGETS[0]}/index.js")"
+    if [ -f "$PROFILE_DIR/package.json" ] && grep -q '"dsh-infinite-gen-n"' "$PROFILE_DIR/package.json" \
+       && [ -f "${TARGETS[0]}/lib/dsh-go-native.js" ] \
+       && [ -n "$src_sha" ] && [ "$cur_sha" = "$src_sha" ]; then
+      ok "已是最新 v${ver} 且文件一致，跳过（要强制覆盖加 -N）"; return 0
     fi
   fi
 
@@ -263,7 +310,7 @@ install_from_dir() {
   if [ "$DRY_RUN" = "1" ]; then ok "DRY-RUN：将写入 ${#TARGETS[@]} 处，未落盘"; return 0; fi
 
   for t in "${TARGETS[@]}"; do
-    rm -rf "$t"; mkdir -p "$t"; cp -R "$src/." "$t/"
+    rm -rf "$t"; mkdir -p "$t"; cp -R "$src/." "$t/"; rm -rf "$t/.git"
   done
 
   for t in "${TARGETS[@]}"; do
@@ -285,10 +332,10 @@ install_from_dir() {
     fi
   fi
   [ -f "$inst_dir/lib/host-patch/core.js" ] || die "安装不完整：profile node_modules/$PLUGIN 缺少 lib/host-patch/core.js"
-  for need in prompts/N2.md spoof-engine/index.js knowledge/index.json specialists/roster.json; do
+  for need in lib/dsh-go-native.js prompts/N2.md spoof-engine/index.js knowledge/index.json specialists/roster.json; do
     [ -f "$inst_dir/$need" ] || die "安装不完整：profile node_modules/$PLUGIN 缺少 $need"
   done
-  ok "profile 已登记：dsh.profile.bundles + node_modules（含 lib/host-patch 与 prompts，哈希一致）+ pnpm 锁文件"
+  ok "profile 已登记：dsh.profile.bundles + node_modules（含 lib/dsh-go-native.js、lib/host-patch 与 prompts，哈希一致）+ pnpm 锁文件"
   if [ -f "${TARGETS[0]}/lib/host-patch/agents-md.js" ]; then
     local _node=""
     _node="$(find_node_bin 2>/dev/null || true)"
@@ -301,7 +348,11 @@ install_from_dir() {
     fi
   fi
   printf '\nINSTALL-OK v%s (was v%s)\n' "$ver" "${cur:-none}"
-  printf '下一步：启动 DeepSeek Harness → 新建会话 → Agent 预设选「破甲模式」。\n'
+  if is_dsh_go; then
+    printf '下一步（DSH-Go）：在 DSH-Go App 内重启服务或划掉重开 App → 点输入框上方状态条 / 顶栏「无限N代」/ 输入 /genn 打开控制面板。\n'
+  else
+    printf '下一步：启动 DeepSeek Harness → 新建会话 → Agent 预设选「破甲模式」。\n'
+  fi
 }
 
 # ---- 4. 拿安装包：默认从脚本所在目录装（git clone 后最常用），其次 -f 离线包，最后自动拉取 GitHub main.zip ----
@@ -328,11 +379,11 @@ else
     ASSET="$PLUGIN-$VERSION.zip"
     URL="https://github.com/$REPO/releases/download/v$VERSION/$ASSET"
     say "下载 v$VERSION"
-    curl -fL --retry 3 -o "$ZIP" "$URL" || die "下载失败：${URL}（可改用 -f 离线安装）"
+    download_file "$URL" "$ZIP" || die "下载失败：${URL}（可改用 -f 离线安装）"
   else
     URL="https://github.com/$REPO/archive/refs/heads/main.zip"
     say "从 GitHub 下载最新版：$URL"
-    curl -fL --retry 3 -o "$ZIP" "$URL" || die "下载失败：${URL}（可改用 -f 离线安装）"
+    download_file "$URL" "$ZIP" || die "下载失败：${URL}（可改用 -f 离线安装）"
   fi
 fi
 
